@@ -38,12 +38,17 @@ bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
     auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
     return x <= y ? y - x < an : x - y < bn;
 }
+#if defined(BASALT_HIP)
+struct RopeFrequencies { float inverse[32]; };
+#else
+using RopeFrequencies = float;
+#endif
 // TAB: the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel does not contain the table read (merely skipping it at run time
 // would change the compiled default path's results).
 template <bool TAB>
 __global__ void apply(const float* x, float* out, int rows, int width,
-                      int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
+                      int n_rot, RopeFrequencies frequencies, float freq_scale, float corr_low, float corr_high,
                       float ext_factor, float mscale, const int* positions, const int32_t* mtab, RopeTab rt) {
     const int row = blockIdx.y;
     const int pair = blockIdx.x * blockDim.x + threadIdx.x;
@@ -58,7 +63,12 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     }
     float c, s;
     if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-        const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
+#if defined(BASALT_HIP)
+        const float inverse = frequencies.inverse[pair];
+#else
+        const float inverse = powf(frequencies, float(pair));
+#endif
+        const float theta_extrap = mrope_pos(mtab, positions[row], pair) * inverse;
         rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
     }
     const float a = x[start + pair], b = x[start + pair + n_rot / 2];
@@ -111,16 +121,24 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
         overlaps(positions, size_t(rows) * sizeof(int), x, bytes)) {
         throw std::invalid_argument("native RoPE buffers partially overlap");
     }
-    // Match pinned host-side float powf before device fast powf/trigonometry.
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
+#if defined(BASALT_HIP)
+    // Round each frequency once on the host; device powf error grows with the position.
+    // Kernel arguments retain these constants through graph replay without a device allocation.
+    const float theta_scale = float(std::pow(double(float(scaling.freq_base)), double(-2.0f / n_rot)));
+    RopeFrequencies frequencies{};
+    for (int pair = 0; pair < n_rot / 2; ++pair)
+        frequencies.inverse[pair] = float(std::pow(double(theta_scale), double(pair)));
+#else
+    const RopeFrequencies frequencies = powf((float) scaling.freq_base, -2.0f / n_rot);
+#endif
     const RopeKernelArgs k = scaling.kernel_args(n_rot);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
     const dim3 grid((head_dim / 2 + 127) / 128, rows);
     if (rt.cos != nullptr)
-        apply<true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
+        apply<true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, frequencies,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     else
-        apply<false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
+        apply<false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, frequencies,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
