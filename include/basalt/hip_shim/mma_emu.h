@@ -61,6 +61,22 @@ __device__ __forceinline__ float dot_bf16(uint32_t a, uint32_t b, float c) {
     return fmaf(__uint_as_float(a & 0xffff0000u), __uint_as_float(b & 0xffff0000u), c);
 }
 
+// E4M3 (OCP fn: bias 7, no infinities, S.1111.111 NaN), decoded exactly
+__device__ __forceinline__ float e4m3_value(uint32_t c) {
+    const uint32_t e = (c >> 3) & 15u, m = c & 7u;
+    float v;
+    if (e == 0) v = static_cast<float>(m) * 0.001953125f;   // m / 8 * 2^-6
+    else if (e == 15 && m == 7) v = __uint_as_float(0x7fc00000u);
+    else v = __uint_as_float(((e + 120u) << 23) | (m << 20));
+    return (c & 0x80u) ? -v : v;
+}
+
+__device__ __forceinline__ float dot_e4m3(uint32_t a, uint32_t b, float c) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) c = fmaf(e4m3_value((a >> (8 * i)) & 0xffu), e4m3_value((b >> (8 * i)) & 0xffu), c);
+    return c;
+}
+
 // tf32 operands are fp32 bit patterns whose low 13 mantissa bits the hardware ignores.
 __device__ __forceinline__ float dot_tf32(uint32_t a, uint32_t b, float c) {
     return fmaf(__uint_as_float(a & 0xffffe000u), __uint_as_float(b & 0xffffe000u), c);
@@ -107,6 +123,16 @@ __device__ __forceinline__ void basalt_mma_m16n8k32_u8s8(int (&d)[4], uint32_t a
     const uint32_t a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1};
     const int c[4] = {c0, c1, c2, c3};
     basalt::hip_mma::mma_core<2>(d, a, b, c, basalt::hip_mma::dot_u8s8);
+}
+
+// mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32: the s8 fragment layout (four codes a word), the products summed
+// in FP32 (the hardware's accumulation order and its intermediate precision are not reproduced)
+__device__ __forceinline__ void basalt_mma_m16n8k32_e4m3(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2,
+                                                         uint32_t a3, uint32_t b0, uint32_t b1, float c0, float c1,
+                                                         float c2, float c3) {
+    const uint32_t a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1};
+    const float c[4] = {c0, c1, c2, c3};
+    basalt::hip_mma::mma_core<2>(d, a, b, c, basalt::hip_mma::dot_e4m3);
 }
 
 // mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32

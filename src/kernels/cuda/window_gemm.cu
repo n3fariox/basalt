@@ -294,7 +294,12 @@ Plan plan_for(const Call& c, int groups = 1) {
     else
         for (int i = 0; i < c.n; ++i) p.tiles += (int) ((c.m[i].rows + rs - 1) / rs);
     p.nchunks = (int) (c.K / p.k->ch);
-    if (c.fmt == Format::F8) {   // whole K in each block: one item a tile, no slices
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool whole_k = c.fmt == Format::F8 || c.fmt == Format::Nvfp4;   // the HIP NVFP4 kernel takes no slices either
+#else
+    const bool whole_k = c.fmt == Format::F8;
+#endif
+    if (whole_k) {   // whole K in each block: one item a tile, no slices
         p.cps = p.nchunks;
         p.grid = p.tiles;
         return p;
@@ -402,6 +407,20 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (T > 32) {   // the HIP kernels' tiles take up to 32 columns: a wider window runs as calls of 32
+        for (int r0 = 0; r0 < T; r0 += 32) {
+            Call g = c;
+            for (int i = 0; i < c.n; ++i) {
+                if (g.m[i].y) g.m[i].y += (int64_t) r0 * c.m[i].ld_y;
+                if (g.m[i].y16) g.m[i].y16 += (int64_t) r0 * c.m[i].ld_y;
+            }
+            if (g.act_out) g.act_out = static_cast<uint16_t*>(g.act_out) + (int64_t) r0 * c.m[0].rows;
+            gemm(g, static_cast<const uint16_t*>(act) + (int64_t) r0 * c.K, std::min(32, T - r0), ws, stream);
+        }
+        return;
+    }
+#endif
     const int groups = (T + kRows - 1) / kRows;
     if (groups > 1 && c.fmt == Format::F8) {   // FP8 slices K inside a block: its row groups run as calls of their own
         for (int r0 = 0; r0 < T; r0 += kRows) {

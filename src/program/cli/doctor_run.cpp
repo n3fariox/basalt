@@ -4,7 +4,9 @@
 #include "serve.hpp"
 
 #include "basalt/log.hpp"
+#if !defined(BASALT_HIP)   // the HIP build uses no cuBLAS
 #include "basalt/platform/cublas_library.hpp"
+#endif
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -38,10 +40,14 @@ std::string driver_version_name() {
 }
 
 Finding check_cublas() {
+#if defined(BASALT_HIP)
+    return {false, "cuBLAS not used (HIP build)"};
+#else
     const basalt::platform::CublasLibrary& lib = basalt::platform::cublas_library();
     if (!lib.loaded) return {true, basalt::platform::cublas_missing_line(lib)};
     return {false, "cuBLAS " + std::to_string(lib.major) + "." + std::to_string(lib.minor) + "." +
                        std::to_string(lib.patch) + " (" + (lib.path.empty() ? lib.file : lib.path) + ")"};
+#endif
 }
 
 constexpr int kPythonProblems = 3;   // serve/doctor.py's PROBLEMS
@@ -81,12 +87,14 @@ MachineReport machine_report() {
     r.findings.back().id = "gpu";
     r.findings.push_back(check_cublas());
     r.findings.back().id = "cublas";
+#if !defined(BASALT_HIP)
     const basalt::platform::CublasLibrary& lib = basalt::platform::cublas_library();
     r.cublas_loaded = lib.loaded;
     if (lib.loaded) {
         r.cublas_path = lib.path.empty() ? lib.file : lib.path;
         r.cublas_version = std::to_string(lib.major) + "." + std::to_string(lib.minor) + "." + std::to_string(lib.patch);
     }
+#endif
     add_ram(r);
     return r;
 }

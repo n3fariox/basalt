@@ -36,7 +36,7 @@ void quantize(const float* /*x*/, const int32_t* /*ids*/, const int32_t* /*bound
 }
 
 void plan_blocks(const int32_t* /*bounds*/, int /*n*/, int32_t* /*tile_off*/, int32_t* /*blk_off*/,
-                 void* /*stream*/) {
+                 void* /*stream*/, int32_t* /*blk_gate*/) {
     throw std::runtime_error("fp4::plan_blocks not ported in HIP Phase 1 (use --spec 1)");
 }
 
@@ -49,6 +49,18 @@ void quantize_tokens(const float* /*x*/, int64_t tokens, int64_t /*cols*/, int64
     if (tokens <= 0) return;
     throw std::runtime_error("fp4::quantize_tokens not ported in HIP Phase 1 (use --spec 1)");
 }
+
+void quantize_tokens_f16(const uint16_t* /*x*/, int64_t tokens, int64_t /*cols*/, int64_t /*ld*/, void* /*a4*/,
+                         float* /*gs*/, void* /*stream*/) {
+    if (tokens <= 0) return;
+    throw std::runtime_error("fp4::quantize_tokens_f16 not ported to HIP");
+}
+
+bool tma_fits(int /*n_embd*/, int /*ff*/) { return false; }   // no TMA on HIP
+
+void run_batch(const Batch& /*b*/, void* /*stream*/) { throw std::runtime_error("fp4::run_batch not ported to HIP"); }
+
+void warm() {}
 
 void run(const Product& /*p*/, void* /*stream*/) {
     throw std::runtime_error("fp4::run not ported in HIP Phase 1 (use --spec 1)");
