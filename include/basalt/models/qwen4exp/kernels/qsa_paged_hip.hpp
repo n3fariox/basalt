@@ -17,7 +17,7 @@ std::size_t qsa_paged_hip_scratch_bytes(int max_ids);
 // NaNs instead of an unchecked cache access. Pointers/spans must otherwise be valid.
 // Query/output are F32 [16][256]. The scale is 1/sqrt(256). No output gating.
 // Requires an explicit stream; no allocations, host transfers or synchronization.
-// This candidate is not selected by the engine's default decode path.
+// The experimental 35B HIP decode adapter supplies the page bounds and scratch.
 void qsa_paged_hip(const float* query, const uint16_t* key_pool, const uint16_t* value_pool,
                    const int32_t* page_table, int logical_pages, int physical_pages, int page_size,
                    const int32_t* ids, const int32_t* step, int max_ids,
