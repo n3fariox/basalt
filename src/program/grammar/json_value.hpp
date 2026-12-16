@@ -22,6 +22,15 @@ struct JsonValue {
     std::vector<JsonValue> items;                           ///< Array
     std::vector<std::pair<std::string, JsonValue>> members; ///< Object, in source order
 
+    // the special members, defaulted after the class: pair<string, JsonValue> needs JsonValue complete, and a
+    // compiler may instantiate an implicit destructor at the class head (clang with libstdc++ 16)
+    JsonValue() = default;
+    JsonValue(const JsonValue&);
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(const JsonValue&);
+    JsonValue& operator=(JsonValue&&) noexcept;
+    ~JsonValue();
+
     bool is(Type t) const { return type == t; }
     const JsonValue* get(const std::string& key) const {
         for (const auto& m : members) if (m.first == key) return &m.second;
@@ -154,6 +163,11 @@ struct JsonValue {
         return o + "\"";
     }
 };
+inline JsonValue::JsonValue(const JsonValue&) = default;
+inline JsonValue::JsonValue(JsonValue&&) noexcept = default;
+inline JsonValue& JsonValue::operator=(const JsonValue&) = default;
+inline JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+inline JsonValue::~JsonValue() = default;
 
 class JsonReader {
 public:

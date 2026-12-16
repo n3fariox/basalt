@@ -69,7 +69,11 @@ MachineReport machine_report() {
     if (cudaDriverGetVersion(&driver) != cudaSuccess) driver = 0;
     r.driver_cuda = driver;
     r.driver_name = driver_version_name();
+#if defined(BASALT_HIP)   // the HIP runtime has no CUDA version to match
+    r.findings.push_back(check_driver(driver, r.driver_name, 0));
+#else
     r.findings.push_back(check_driver(driver, r.driver_name, CUDART_VERSION / 1000));
+#endif
     r.findings.back().id = "driver";
     for (const GpuCard& c : visible_gpus(r.cards_known))
         r.cards.push_back({c.smi, c.name, c.cc_major, c.cc_minor, (unsigned long long) (c.vram >> 20)});

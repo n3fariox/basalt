@@ -235,6 +235,28 @@ endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_prefill_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)
 
+# HIP: the libraries built on sm_90+ TMA, mbarrier and block-scaled tensor-core code take stand-ins (queries answer "not
+# available", products stop with an error) or their HIP versions (prefill_fp4 / prefill_mxfp8's expert products)
+if(BASALT_BACKEND STREQUAL "HIP")
+  set(_hip_stub_dir ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/hip_stubs)
+  set(_hip_swaps
+    "prefill_i8|${_hip_stub_dir}/i8_gemm_stub.cpp"
+    "prefill_q8|${_hip_stub_dir}/q8_gemm_stub.cpp"
+    "prefill_fp8|${_hip_stub_dir}/fp8_prefill_stub.cpp"
+    "fp8_tma|${_hip_stub_dir}/fp8_tma_stub.cpp"
+    "kernels_tile|${_hip_stub_dir}/kernels_tile_stub.cpp"
+    "model_qwen4exp_hc_fp8_mix|${_hip_stub_dir}/hc_fp8_mix_stub.cpp"
+    "prefill_fp4|${_hip_stub_dir}/prefill_fp4_stub.cpp|${_hip_stub_dir}/fp4_dense_stub.cpp|${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_fp4_hip.cu|${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/q8_0_hip.cu"
+    "prefill_mxfp8|${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mxfp8_hip.cu")
+  foreach(_swap IN LISTS _hip_swaps)
+    string(REPLACE "|" ";" _swap "${_swap}")
+    list(POP_FRONT _swap _target)
+    if(TARGET ${_target})
+      set_property(TARGET ${_target} PROPERTY SOURCES ${_swap})
+    endif()
+  endforeach()
+endif()
+
 # HIP: every CUDA source compiles as HIP (with the shim), whichever target lists it, and nvcc-only per-source options are
 # dropped (they are spelled for nvcc; the HIP flags are global, above).
 if(BASALT_BACKEND STREQUAL "HIP")

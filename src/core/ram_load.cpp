@@ -20,6 +20,14 @@ namespace basalt::core {
 
 namespace {
 
+#if defined(BASALT_HIP)
+[[maybe_unused]] bool device_ctx_active(int ordinal) {
+    unsigned int flags = 0;
+    int active = 0;
+    if (hipDevicePrimaryCtxGetState(ordinal, &flags, &active) != hipSuccess) { (void) hipGetLastError(); return false; }
+    return active != 0;
+}
+#else
 struct PrimaryCtxFns {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
     CUresult (CUDAAPI* primary_ctx_state)(CUdevice, unsigned int*, int*) = nullptr;
@@ -45,6 +53,7 @@ struct PrimaryCtxFns {
     return f.device_get(&cu, ordinal) == CUDA_SUCCESS &&
            f.primary_ctx_state(cu, &flags, &active) == CUDA_SUCCESS && active != 0;
 }
+#endif
 
 bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only) {
     if constexpr (!platform::kBoundHostRegistration) {

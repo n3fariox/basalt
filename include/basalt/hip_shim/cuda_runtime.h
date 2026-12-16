@@ -73,6 +73,18 @@ using cudaFunction_t = hipFunction_t;
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
+#define cudaMemcpy2D hipMemcpy2D
+#define cudaMemset2DAsync hipMemset2DAsync
+#define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
+#define cudaStreamCaptureMode hipStreamCaptureMode
+#define cudaEventRecordExternal hipEventRecordExternal
+#define cudaEventBlockingSync hipEventBlockingSync
+#define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
+#define cudaErrorStreamCaptureInvalidated hipErrorStreamCaptureInvalidated
+#define cudaDeviceSetLimit hipDeviceSetLimit
+#define cudaLimitStackSize hipLimitStackSize
+#define cudaDevAttrConcurrentKernels hipDeviceAttributeConcurrentKernels
+#define cudaDevAttrAsyncEngineCount hipDeviceAttributeAsyncEngineCount
 #define cudaGraphUpload hipGraphUpload
 #define cudaGraphCreate hipGraphCreate
 #define cudaGraphInstantiateFlagUseNodePriority hipGraphInstantiateFlagUseNodePriority
@@ -131,6 +143,19 @@ using cudaFunction_t = hipFunction_t;
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphGetNodes hipGraphGetNodes
+// CUDA 12's cudaGraphExecUpdate (one result struct) over HIP's (error node and result apart)
+struct cudaGraphExecUpdateResultInfo {
+    hipGraphExecUpdateResult result;
+    hipGraphNode_t errorNode;
+    hipGraphNode_t errorFromNode;
+};
+inline cudaError_t cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t graph, cudaGraphExecUpdateResultInfo* info) {
+    hipGraphNode_t err = nullptr;
+    hipGraphExecUpdateResult r = hipGraphExecUpdateSuccess;
+    const hipError_t e = hipGraphExecUpdate(exec, graph, &err, &r);
+    if (info) { info->result = r; info->errorNode = err; info->errorFromNode = nullptr; }
+    return e;
+}
 inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph, unsigned long long flags = 0) {
     return hipGraphInstantiateWithFlags(exec, graph, flags);
 }
