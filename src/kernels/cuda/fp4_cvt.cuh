@@ -11,6 +11,26 @@ namespace basalt::kernels {
 
 // the four bytes of a word as four f16 pairs of E2M1 codes, exactly: byte j (first code in its low nibble) as d[j] (the
 // conversions read the bytes in place, no shifts)
+#if defined(BASALT_HIP)
+// HIP: no E2M1 / E4M3 conversion instructions on RDNA; the same exact values from a table and the FP8 helper
+__device__ __forceinline__ uint32_t e2m1_f16(uint32_t c) {   // one 4-bit code as FP16 bits
+    constexpr uint16_t mag[8] = {0x0000, 0x3800, 0x3C00, 0x3E00, 0x4000, 0x4200, 0x4400, 0x4600};
+    return mag[c & 7] | ((c & 8) << 12);
+}
+__device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t b = (w >> (8 * j)) & 0xff;
+        d[j] = e2m1_f16(b) | (e2m1_f16(b >> 4) << 16);
+    }
+}
+__device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t& hi) {
+    const __half2_raw l = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xffff), __NV_E4M3);
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w >> 16), __NV_E4M3);
+    __builtin_memcpy(&lo, &l, 4);   // .x the low half, as cvt.rn.f16x2.e4m3x2
+    __builtin_memcpy(&hi, &h, 4);
+}
+#else
 __device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
     asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n"
         " cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
@@ -21,6 +41,7 @@ __device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t&
     asm("{ .reg .b16 h0, h1; mov.b32 {h0, h1}, %2; cvt.rn.f16x2.e4m3x2 %0, h0; cvt.rn.f16x2.e4m3x2 %1, h1; }"
         : "=r"(lo), "=r"(hi) : "r"(w));
 }
+#endif
 
 // The two E4M3 scale bytes of one raw NVFP4 block (db = the 16-bit pair, low byte = group 2b) as the FP16 pair
 // {s_2b, s_2b + 1}. E4M3 -> FP16 is exact, subnormals included.

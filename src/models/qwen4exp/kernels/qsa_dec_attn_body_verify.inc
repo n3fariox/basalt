@@ -85,6 +85,10 @@ __device__ __forceinline__ void v_wait(int pending) {   // cp.async groups still
     }
 }
 
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) { basalt_ldmatrix_b16<4, false>(r, p); }
+__device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) { basalt_ldmatrix_b16<4, true>(r, p); }
+#else
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -95,10 +99,15 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
 }
+#endif
 __device__ __forceinline__ float v_ex2(float x) {
+#if defined(BASALT_HIP)
+    return __builtin_amdgcn_exp2f(x);
+#else
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
     return y;
+#endif
 }
 // eight INT8 codes times their fp16 group scale, as eight fp16 (NInfer's sparse_gqa_expand): offset-binary bytes become
 // the exact halves 1024 + (code + 128), minus 1152 the code, then one rounding of the product

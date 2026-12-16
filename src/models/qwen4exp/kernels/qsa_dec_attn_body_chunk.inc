@@ -44,6 +44,11 @@ __device__ __forceinline__ int head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
 
+#if defined(BASALT_HIP)   // synchronous copies: nothing to wait for
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem) { basalt_cp_async<16>(smem, gmem); }
+__device__ __forceinline__ void cp_async8(void* smem, const void* gmem) { basalt_cp_async<8>(smem, gmem); }
+__device__ __forceinline__ void cp_async_wait_all() {}
+#else
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
@@ -53,6 +58,7 @@ __device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(gmem));
 }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::); }
+#endif
 
 // Shared chunk rows hold the pool's fp16, int8 or packed Q4_0 data. Only int8 stages separate scales.
 template <int KV_MODE> struct ChunkSmem {
@@ -319,6 +325,9 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
 
 // sigmoid gate with the fast-math sequence native_qsa_gate_apply compiles to
 __device__ __forceinline__ float gate_fast(float x, float raw) {
+#if defined(BASALT_HIP)   // the same steps: x * rcp(1 + 2^(-raw log2 e))
+    return x * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(raw * -1.44269502162933349609375f));
+#else
     float y;
     asm("{\n\t.reg .f32 t, e, d, r;\n\t"
         "mul.ftz.f32 t, %2, 0fBFB8AA3B;\n\t"
@@ -328,6 +337,7 @@ __device__ __forceinline__ float gate_fast(float x, float raw) {
         "mul.ftz.f32 %0, %1, r;\n\t}"
         : "=f"(y) : "f"(x), "f"(raw));
     return y;
+#endif
 }
 
 
