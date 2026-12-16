@@ -33,12 +33,17 @@ __device__ __forceinline__ void lds_barrier() {
 #endif
 }
 
-struct EmptyLut {};
 struct ActiveLut { uint2 lut[128]; };
+// The LUT-less layout is a specialization rather than an empty [[no_unique_address]] member: the MSVC ABI ignores
+// that attribute, so the empty member would add bytes and break the LDS budgets below on Windows.
 template <typename SmemT, bool UseLut>
 struct SmemWithLut {
     SmemT sm;
-    [[no_unique_address]] std::conditional_t<UseLut, ActiveLut, EmptyLut> lut_box;
+    ActiveLut lut_box;
+};
+template <typename SmemT>
+struct SmemWithLut<SmemT, false> {
+    SmemT sm;
 };
 
 void ck(cudaError_t e, const char* what) {

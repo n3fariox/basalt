@@ -27,8 +27,9 @@
 #endif
 
 // Marks a function that uses AVX2, FMA and F16C intrinsics in a translation unit built without those flags. MSVC
-// accepts the intrinsics in any function and needs no marking.
-#if defined(_MSC_VER) || !defined(BASALT_ARCH_X86)
+// accepts the intrinsics in any function and needs no marking; clang targeting the MSVC ABI defines _MSC_VER but
+// still checks each function's target features, so it takes the attribute.
+#if (defined(_MSC_VER) && !defined(__clang__)) || !defined(BASALT_ARCH_X86)
 #define BASALT_TARGET_AVX2_FMA_F16C
 #else
 #define BASALT_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
@@ -151,7 +152,7 @@ inline float f16_round(float x) {
 #if defined(BASALT_ARCH_ARM64) && defined(_MSC_VER)
     // fcvt to half and back, in the FPCR's rounding mode (nearest even, which nothing in the engine changes)
     return vgetq_lane_f32(vcvt_f32_f16(vcvt_f16_f32(vdupq_n_f32(x))), 0);
-#elif defined(_MSC_VER)
+#elif defined(_MSC_VER) && !defined(__clang__)
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
 #else
     return (float) (_Float16) x;

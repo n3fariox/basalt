@@ -18,7 +18,6 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 
-#if !defined(BASALT_HIP)
 namespace basalt::kernels {
 namespace {
 
@@ -92,13 +91,11 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // partials in the cluster's shared memory, scaling each stream's by its rsqrt.  So each CTA moves one stream's
 // activations once, and nothing goes through global memory or atomics.  A thread takes 4-column slices, consecutive
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
+// Stream c's share of DOWN_ROWS rows of [q_down; q_inject] for TT tokens: the rows' dot products (unscaled) and the
+// stream's sum of squares into part ([DOWN_ROWS + 1][TT]), through red ([DOWN_THREADS / 32][DOWN_ROWS + 1][TT]).
 template <int TT>
-__device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
-    namespace cg = cooperative_groups;
+__device__ void hc8_down_stream(const Hc8Gr& p, int c, int grp, float (*red)[DOWN_ROWS + 1][TT], float (*part)[TT]) {
     constexpr int NW = DOWN_THREADS / 32;
-    __shared__ float red[NW][DOWN_ROWS + 1][TT];   // the rows' dot products, then the sum of squares
-    __shared__ float part[DOWN_ROWS + 1][TT];
-    cg::cluster_group cl = cg::this_cluster();
     const int D = p.n * p.hc, nrows = p.lr + p.ninj, ns = p.n / 4;
     const int8_t* q[DOWN_ROWS];
     const uint16_t* s[DOWN_ROWS];
@@ -172,21 +169,41 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
         for (int w = 0; w < NW; ++w) v += red[w][r][t];
         part[r][t] = v;
     }
+}
+// Row r of the group from every stream's partials (stream cc's at parts(cc)): lo (silu of the sum / hc) or the injection.
+template <int TT, class Parts>
+__device__ __forceinline__ void hc8_down_finish(const Hc8Gr& p, int grp, int r, int t, Parts parts) {
+    const int k = grp * DOWN_ROWS + r, t0 = p.t_base + (int) blockIdx.z * TT;
+    float v = 0.0f;
+    for (int cc = 0; cc < p.hc; ++cc) {
+        const float* rp = parts(cc);
+        v = fmaf(rsqrtf(rp[DOWN_ROWS * TT + t] / (float) p.n + p.eps), rp[r * TT + t], v);
+    }
+    if (k < p.lr) {
+        const float x = v / (float) p.hc;
+        p.lo[t0 + t][k] = x / (1.0f + expf(-x));
+    } else {
+        p.inj_out[t0 + t][k - p.lr] = v;
+    }
+}
+#if !defined(BASALT_HIP)
+// A cluster of MAX_HC CTAs: CTA c takes stream c's partials, then finishes the rows r with r % MAX_HC == c from all the
+// streams' partials in the cluster's shared memory.  So each CTA moves one stream's activations once, and nothing goes
+// through global memory or atomics.  Cluster 0 writes rs.
+template <int TT>
+__device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
+    namespace cg = cooperative_groups;
+    constexpr int NW = DOWN_THREADS / 32;
+    __shared__ float red[NW][DOWN_ROWS + 1][TT];   // the rows' dot products, then the sum of squares
+    __shared__ float part[DOWN_ROWS + 1][TT];
+    cg::cluster_group cl = cg::this_cluster();
+    const int nrows = p.lr + p.ninj, t0 = p.t_base + (int) blockIdx.z * TT;
+    hc8_down_stream<TT>(p, c, grp, red, part);
     cl.sync();
     for (int i = threadIdx.x; i < DOWN_ROWS * TT; i += DOWN_THREADS) {
         const int r = i / TT, t = i % TT, k = grp * DOWN_ROWS + r;
         if (r % MAX_HC != c || k >= nrows) continue;
-        float v = 0.0f;
-        for (int cc = 0; cc < p.hc; ++cc) {
-            const float* rp = cl.map_shared_rank(&part[0][0], cc);
-            v = fmaf(rsqrtf(rp[DOWN_ROWS * TT + t] / (float) p.n + p.eps), rp[r * TT + t], v);
-        }
-        if (k < p.lr) {
-            const float x = v / (float) p.hc;
-            p.lo[t0 + t][k] = x / (1.0f + expf(-x));
-        } else {
-            p.inj_out[t0 + t][k - p.lr] = v;
-        }
+        hc8_down_finish<TT>(p, grp, r, t, [&](int cc) { return (const float*) cl.map_shared_rank(&part[0][0], cc); });
     }
     if (grp == 0 && c < p.hc && threadIdx.x < TT)
         p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
@@ -196,6 +213,32 @@ template <int TT>
 __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
     hc8_down<TT>(p, blockIdx.x, blockIdx.y);
 }
+#else
+// HIP (no clusters): one block takes the MAX_HC streams' partials of its row group in turn, into its own shared
+// memory, then finishes every row of the group; the same operations as the cluster's (grid: blockIdx.y the group, as
+// there, blockIdx.x 0).
+template <int TT>
+__global__ void __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
+    constexpr int NW = DOWN_THREADS / 32;
+    __shared__ float red[NW][DOWN_ROWS + 1][TT];
+    __shared__ float part[MAX_HC][DOWN_ROWS + 1][TT];
+    const int grp = blockIdx.y, nrows = p.lr + p.ninj, t0 = p.t_base + (int) blockIdx.z * TT;
+    for (int c = 0; c < MAX_HC; ++c) {
+        hc8_down_stream<TT>(p, c, grp, red, part[c]);
+        __syncthreads();   // red is taken again by the next stream
+    }
+    for (int i = threadIdx.x; i < DOWN_ROWS * TT; i += DOWN_THREADS) {
+        const int r = i / TT, t = i % TT, k = grp * DOWN_ROWS + r;
+        if (k >= nrows) continue;
+        hc8_down_finish<TT>(p, grp, r, t, [&](int cc) { return (const float*) &part[cc][0][0]; });
+    }
+    if (grp == 0)
+        for (int i = threadIdx.x; i < p.hc * TT; i += DOWN_THREADS) {
+            const int c = i / TT, t = i % TT;
+            p.rs[t0 + t][c] = rsqrtf(part[c][DOWN_ROWS][t] / (float) p.n + p.eps);
+        }
+}
+#endif
 
 // One warp per output column d: the hc rows c*n + d as 16-byte chunks spread over the lanes, loaded before lo is staged in
 // shared memory; a lane reads its chunk's lo values in a rotated order so the lanes of a phase hit distinct banks.  Then
@@ -350,6 +393,11 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
     p.apply = a[0].apply; p.eps = a[0].eps;
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(BASALT_HIP)
+    constexpr unsigned kDownX = 1;   // one block takes every stream of its row group
+#else
+    constexpr unsigned kDownX = MAX_HC;   // a cluster: a CTA a stream
+#endif
     const unsigned rows = (unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS);
     const unsigned cols = (unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32));
     // whole tiles of 8 tokens side by side in one launch pair, then the rest: every token's values are the same
@@ -357,11 +405,11 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     const int full = n_tok / TILE, rest = n_tok % TILE;
     if (full > 0) {
         p.t_base = 0;
-        hc8_down_kernel<TILE><<<dim3((unsigned) MAX_HC, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
+        hc8_down_kernel<TILE><<<dim3(kDownX, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
         hc8_up_kernel<TILE><<<dim3(cols, 1, (unsigned) full), UP_THREADS, 0, st>>>(p);
     }
     p.t_base = full * TILE;
-    const dim3 down_grid((unsigned) MAX_HC, rows), up_grid(cols);
+    const dim3 down_grid(kDownX, rows), up_grid(cols);
     switch (rest) {
         case 0: break;
         case 1: hc8_down_kernel<1><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<1><<<up_grid, UP_THREADS, 0, st>>>(p); break;
@@ -382,16 +430,3 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
 }
 
 }  // namespace basalt::kernels
-#else   // BASALT_HIP: the read is built on thread-block clusters, which RDNA4 does not have
-namespace basalt::kernels {
-// false (the caller's BF16 read) for matrices without 8-bit copies; a read of 8-bit copies has no other form (the
-// BF16 matrices are dropped), so it stops the run instead of reading them
-bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t, int64_t, void*) {
-    if (n_tok < 1 || a == nullptr) return false;
-    Hc8View v;
-    if (!hc8_view(a[0].w_down, v)) return false;
-    basalt::log::error("basalt", "hc8_gr_read_multi: the 8-bit hyper-connection read needs clusters, which HIP does not have");
-    std::exit(1);
-}
-}  // namespace basalt::kernels
-#endif
