@@ -1,5 +1,11 @@
-# basalt: a local inference engine for one NVIDIA GPU.
+# basalt: a local inference engine for one NVIDIA GPU (experimental AMD HIP gfx1201 support: BASALT_BACKEND=HIP).
 cmake_minimum_required(VERSION 3.24)
+set(BASALT_BACKEND "CUDA" CACHE STRING "GPU backend: CUDA or HIP")
+set_property(CACHE BASALT_BACKEND PROPERTY STRINGS CUDA HIP)
+set(BASALT_HIP_ARCH "gfx1201" CACHE STRING "AMD HIP architecture when BASALT_BACKEND=HIP")
+if(NOT BASALT_BACKEND STREQUAL "CUDA" AND NOT BASALT_BACKEND STREQUAL "HIP")
+  message(FATAL_ERROR "BASALT_BACKEND is '${BASALT_BACKEND}'; expected CUDA or HIP")
+endif()
 # The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after
 # project(): cmake/target_arch.cmake sets it there when the caller named none.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -7,16 +13,30 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 # The generator, its build tool and nvcc, before project() runs any of them (cmake/requirements.cmake).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
-basalt_check_build_tools()
+if(BASALT_BACKEND STREQUAL "CUDA")
+  basalt_check_build_tools()
+endif()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
-project(basalt VERSION 0.8.0 LANGUAGES C CXX CUDA)
+if(BASALT_BACKEND STREQUAL "HIP")
+  project(basalt VERSION 0.8.0 LANGUAGES C CXX)
+else()
+  project(basalt VERSION 0.8.0 LANGUAGES C CXX CUDA)
+endif()
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
 endif()
 basalt_check_host_compiler()
-include(cmake/target_arch.cmake)
+if(BASALT_BACKEND STREQUAL "HIP")
+  # the engine's sources read the CUDA capability they were built for; gfx1201 stands in as 12.0
+  set(BASALT_ARM64 OFF)
+  set(BASALT_CUDA_CC 120)
+  set(BASALT_CUDA_ARCH_A 120)   # read only by CUDA_ARCHITECTURES, which HIP sources ignore
+  add_compile_definitions(BASALT_CUDA_CC=120)
+else()
+  include(cmake/target_arch.cmake)
+endif()
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
@@ -37,7 +57,7 @@ option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in additio
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
-if(BASALT_NVTX)
+if(BASALT_NVTX AND BASALT_BACKEND STREQUAL "CUDA")
   find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)
   if(BASALT_NVTX_INCLUDE_DIR)
     add_compile_definitions(BASALT_NVTX=1)
@@ -69,6 +89,39 @@ function(basalt_gpu_test)
   _basalt_labelled_test(gpu ${ARGN})
 endfunction()
 
+if(BASALT_BACKEND STREQUAL "HIP")
+  # HIP (gfx1201): the CUDA sources compile as HIP through include/basalt/hip_shim, force-included as cuda_runtime.h.
+  # BASALT_ROCM_ROOT: the ROCm installation (an extracted SDK elsewhere than /opt/rocm works too).
+  set(BASALT_ROCM_ROOT "/opt/rocm" CACHE PATH "ROCm installation root for BASALT_BACKEND=HIP")
+  set(CMAKE_HIP_STANDARD 20)
+  set(CMAKE_HIP_STANDARD_REQUIRED ON)
+  set(CMAKE_HIP_EXTENSIONS OFF)
+  set(CMAKE_HIP_ARCHITECTURES "${BASALT_HIP_ARCH}")
+  enable_language(HIP)
+  find_package(hip REQUIRED PATHS ${BASALT_ROCM_ROOT} ${BASALT_ROCM_ROOT}/hip)
+  message(STATUS "basalt: HIP arch ${CMAKE_HIP_ARCHITECTURES}")
+  add_library(basalt_hip_runtime INTERFACE)
+  target_include_directories(basalt_hip_runtime BEFORE INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim ${BASALT_ROCM_ROOT}/include)
+  target_compile_definitions(basalt_hip_runtime INTERFACE BASALT_HIP=1 __HIP_PLATFORM_AMD__=1)
+  target_link_libraries(basalt_hip_runtime INTERFACE hip::host)
+  if(NOT WIN32)
+    target_link_options(basalt_hip_runtime INTERFACE "-Wl,-rpath,${BASALT_ROCM_ROOT}/lib")
+  endif()
+  include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim)
+  include_directories(${BASALT_ROCM_ROOT}/include)
+  add_compile_definitions(BASALT_HIP=1 __HIP_PLATFORM_AMD__=1)
+  string(APPEND CMAKE_HIP_FLAGS " -DOCML_BASIC_ROUNDED_OPERATIONS -include \"${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim/cuda_runtime.h\"")
+  set(_gpu_runtime_target basalt_hip_runtime)
+  set(_gpu_include_directories ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim ${BASALT_ROCM_ROOT}/include)
+  # the CUDA toolkit's imported targets, named by targets shared with the CUDA build: the runtime maps to HIP's, the
+  # rest to nothing (the HIP build carries its own products in place of cuBLAS)
+  foreach(_t cudart cudart_static cublas cublasLt cuda_driver nvml)
+    add_library(CUDA::${_t} INTERFACE IMPORTED)
+  endforeach()
+  target_link_libraries(CUDA::cudart INTERFACE basalt_hip_runtime)
+  target_link_libraries(CUDA::cudart_static INTERFACE basalt_hip_runtime)
+else()
 # the toolkit libraries (cudart, cuBLAS) come from the CUDA compiler's own toolkit: without a root, FindCUDAToolkit can take
 # them from a distribution package's library root instead (Debian's nvidia-cuda-toolkit), an older cuBLAS beside a newer nvcc
 if(NOT DEFINED CUDAToolkit_ROOT AND NOT DEFINED ENV{CUDAToolkit_ROOT} AND CMAKE_CUDA_COMPILER_TOOLKIT_ROOT)
@@ -87,6 +140,7 @@ message(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
 # `cublas_library` (cmake/cublas.cmake), never linked.
 set(_gpu_runtime_target CUDA::cudart_static)
 set(_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+endif()
 
 # MSVC reports __cplusplus as 199711L unless /Zc:__cplusplus is given. cuda.h applies alignas(TENSOR_MAP_ALIGN) to
 # CUtensorMap only when __cplusplus says C++11 or later, so without the option the type keeps the 8-byte alignment
@@ -113,11 +167,22 @@ endif()
 
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
-include(${CMAKE_CURRENT_LIST_DIR}/cmake/cublas.cmake)
+if(BASALT_BACKEND STREQUAL "HIP")
+  add_library(cublas_library INTERFACE)   # no cuBLAS: the HIP build's products are its own
+else()
+  include(${CMAKE_CURRENT_LIST_DIR}/cmake/cublas.cmake)
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/python_env.cmake)
 
 # BASALT_MODELS: which models this build contains (all by default).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
+if(BASALT_BACKEND STREQUAL "HIP")
+  foreach(_m IN LISTS BASALT_MODELS)
+    if(NOT _m STREQUAL "qwen4exp")
+      message(FATAL_ERROR "BASALT_BACKEND=HIP supports only BASALT_MODELS=qwen4exp (got '${_m}')")
+    endif()
+  endforeach()
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/flag_table.cmake)
 
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and
@@ -169,3 +234,26 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_host.cmake)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_prefill_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)
+
+# HIP: every CUDA source compiles as HIP (with the shim), whichever target lists it, and nvcc-only per-source options are
+# dropped (they are spelled for nvcc; the HIP flags are global, above).
+if(BASALT_BACKEND STREQUAL "HIP")
+  get_property(_basalt_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+  get_property(_basalt_vision_targets DIRECTORY tools/vision PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(_t IN LISTS _basalt_targets _basalt_vision_targets)
+    get_target_property(_srcs ${_t} SOURCES)
+    if(NOT _srcs)
+      continue()
+    endif()
+    foreach(_s IN LISTS _srcs)
+      if(_s MATCHES "\\.cu$")
+        set_source_files_properties(${_s} TARGET_DIRECTORY ${_t} PROPERTIES LANGUAGE HIP)
+        get_source_file_property(_o ${_s} TARGET_DIRECTORY ${_t} COMPILE_OPTIONS)
+        if(_o)
+          list(FILTER _o EXCLUDE REGEX "^(-?-use_fast_math|--extended-lambda|--generate-code.*|-Xcompiler.*|-lineinfo|--expt-.*|-maxrregcount.*)$")
+          set_source_files_properties(${_s} TARGET_DIRECTORY ${_t} PROPERTIES COMPILE_OPTIONS "${_o}")
+        endif()
+      endif()
+    endforeach()
+  endforeach()
+endif()

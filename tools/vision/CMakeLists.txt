@@ -31,7 +31,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # the root project's `warnings` and `platform` targets, read from the one file both configurations include
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/platform.cmake)
 endif()
-find_package(CUDAToolkit REQUIRED)
+if(NOT BASALT_BACKEND STREQUAL "HIP")   # HIP: the root project maps the CUDA targets (root build only)
+  find_package(CUDAToolkit REQUIRED)
+endif()
 find_package(Threads REQUIRED)
 
 set(VISION_ROOT ${CMAKE_CURRENT_LIST_DIR}/../..)
