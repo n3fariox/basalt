@@ -5,6 +5,11 @@
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/platform/process.hpp"
 
+#if defined(BASALT_HIP)
+#include "basalt/platform/hip_device_map.hpp"
+#include <cuda_runtime.h>
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -338,20 +343,25 @@ int main() {
     // Under CUDA_VISIBLE_DEVICES (or HIP_VISIBLE_DEVICES on HIP) the numbers count within its list, and the narrowed list keeps its tokens.
     {
 #if defined(BASALT_HIP)
-        basalt::platform::set_env("ROCR_VISIBLE_DEVICES", "");
-        basalt::platform::set_env("HIP_VISIBLE_DEVICES", "1,0");
-        bool known = false;
-        const std::vector<GpuCard> v = visible_gpus(known);
-        CHECK(known && v.size() == 2);
-        if (v.size() == 2) {
-            CHECK_STR(v[0].token, "1");
-            CHECK_STR(v[1].token, "0");
-            apply_gpus(v, pick("1", v).cards);
-            const char* now = std::getenv("HIP_VISIBLE_DEVICES");
-            CHECK_STR(now ? now : "", "0");
-        }
-        basalt::platform::set_env("HIP_VISIBLE_DEVICES", "-1");
-        CHECK(visible_gpus(known).empty() && known);
+        const std::vector<GpuCard> v = {
+            card(0, "AMD Radeon 610M", 10, 3, 50, 28),
+            card(1, "AMD Radeon RX 9070 XT", 12, 0, 640, 16)};
+        const auto choice = pick("1", v);
+        CHECK(choice.error.empty());
+        apply_gpus(v, choice.cards);
+        const auto& map = basalt::platform::hip_device_map;
+        CHECK(map.selected() && map.count() == 1);
+        int seen = -1;
+        CHECK(cudaGetDeviceCount(&seen) == cudaSuccess && seen == 1);
+        CHECK(cudaGetDeviceCount(nullptr) == cudaErrorInvalidValue);
+        CHECK(map.physical(0) == 1 && map.logical(1) == 0);
+        CHECK(map.physical(1) == -1 && map.physical(-1) == -1 && map.logical(0) == -1);
+        apply_gpus(v, {1, 0});
+        CHECK(map.count() == 2 && map.physical(0) == 1 && map.physical(1) == 0);
+        CHECK(map.logical(0) == 1 && map.logical(1) == 0);
+        apply_gpus(v, {});
+        CHECK(map.count() == 0 && map.physical(0) == -1);
+        CHECK(cudaGetDeviceCount(&seen) == cudaSuccess && seen == 0);
 #else
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "1,0");
         bool known = false;

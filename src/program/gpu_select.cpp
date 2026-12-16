@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 namespace basalt::program {
 
@@ -74,7 +75,7 @@ NvmlCards read_nvml() {
     NvmlCards out;
 #if defined(BASALT_HIP)
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n < 0) {
+    if (hipGetDeviceCount(&n) != cudaSuccess || n < 0) {
         cudaGetLastError();
         return out;
     }
@@ -84,7 +85,7 @@ NvmlCards read_nvml() {
         c.token = std::to_string(i);
         c.smi = i;
         std::string id;
-        if (cudaGetDeviceProperties(&p, i) == cudaSuccess) {
+        if (hipGetDeviceProperties(&p, i) == cudaSuccess) {
             c.name = p.name;
             c.vram = static_cast<uint64_t>(p.totalGlobalMem);
             const bool is_gfx1201 =
@@ -385,25 +386,9 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
 std::vector<GpuCard> visible_gpus(bool& known) {
     const NvmlCards nv = read_nvml();
 #if defined(BASALT_HIP)
-    const char* env = std::getenv("HIP_VISIBLE_DEVICES");
-    if (env == nullptr) env = std::getenv("ROCR_VISIBLE_DEVICES");
-    if (env == nullptr) {
-        known = nv.ok;
-        return nv.cards;
-    }
-    known = true;
-    std::vector<GpuCard> out;
-    size_t ord = 0;
-    for (const std::string& w : split_commas(env)) {
-        if (w.empty() || w == "-1") break;
-        GpuCard c;
-        if (ord < nv.cards.size()) c = nv.cards[ord];
-        c.smi = all_digits(w) ? std::atoi(w.c_str()) : static_cast<int>(ord);
-        c.token = w;
-        out.push_back(c);
-        ++ord;
-    }
-    return out;
+    // HIP already applies process visibility during discovery.
+    known = nv.ok;
+    return nv.cards;
 #else
     const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
     if (env == nullptr) {
@@ -437,14 +422,21 @@ std::vector<GpuCard> visible_gpus(bool& known) {
 }
 
 void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& cards) {
+#if defined(BASALT_HIP)
+    std::vector<int> ordinals;
+    for (int i : cards) {
+        if (i < 0 || static_cast<size_t>(i) >= visible.size())
+            throw std::invalid_argument("HIP GPU selection is outside the discovered device list");
+        ordinals.push_back(std::stoi(visible[static_cast<size_t>(i)].token));
+    }
+    basalt::platform::hip_device_map.select(std::move(ordinals));
+#else
     std::string list;
     for (int i : cards) {
         if (!list.empty()) list += ',';
         list += (i >= 0 && (size_t) i < visible.size()) ? visible[(size_t) i].token : std::to_string(i);
     }
-#if defined(BASALT_HIP)
-    basalt::platform::set_env("HIP_VISIBLE_DEVICES", list);
-#else
+
     // numbers are nvidia-smi's, which is the PCI bus order; CUDA's own default order differs
     basalt::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     basalt::platform::set_env("CUDA_VISIBLE_DEVICES", list);

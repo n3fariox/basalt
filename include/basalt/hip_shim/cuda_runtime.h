@@ -11,6 +11,7 @@
 #undef __noinline__
 #endif
 
+#include "basalt/platform/hip_device_map.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
@@ -85,17 +86,10 @@ using cudaFunction_t = hipFunction_t;
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
-#define cudaMemcpyPeerAsync hipMemcpyPeerAsync
+
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
-#define cudaGetDevice hipGetDevice
-#define cudaSetDevice hipSetDevice
-#define cudaGetDeviceCount hipGetDeviceCount
-#define cudaGetDeviceProperties hipGetDeviceProperties
-#define cudaDeviceGetAttribute hipDeviceGetAttribute
-#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
-#define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
-#define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
+
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaStreamCreate hipStreamCreate
@@ -147,14 +141,60 @@ inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks,
 #define cudaGetLastError hipGetLastError
 #define cudaGetErrorString hipGetErrorString
 
+// HIP discovery initializes the runtime, so changing visibility afterwards cannot renumber it.
+inline cudaError_t cudaGetDeviceCount(int* count) {
+    if (!count) return hipErrorInvalidValue;
+    const auto& map = basalt::platform::hip_device_map;
+    if (!map.selected()) return hipGetDeviceCount(count);
+    *count = map.count();
+    return hipSuccess;
+}
+inline cudaError_t cudaGetDevice(int* device) {
+    if (!device) return hipErrorInvalidValue;
+    int physical = -1;
+    const auto error = hipGetDevice(&physical);
+    if (error != hipSuccess) return error;
+    *device = basalt::platform::hip_device_map.logical(physical);
+    return *device >= 0 ? hipSuccess : hipErrorInvalidDevice;
+}
+inline cudaError_t cudaSetDevice(int device) {
+    return hipSetDevice(basalt::platform::hip_device_map.physical(device));
+}
+inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* props, int device) {
+    return hipGetDeviceProperties(props, basalt::platform::hip_device_map.physical(device));
+}
+inline cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device) {
+    return hipDeviceGetAttribute(value, attr, basalt::platform::hip_device_map.physical(device));
+}
+inline cudaError_t cudaDeviceGetPCIBusId(char* id, int len, int device) {
+    return hipDeviceGetPCIBusId(id, len, basalt::platform::hip_device_map.physical(device));
+}
+inline cudaError_t cudaDeviceCanAccessPeer(int* access, int device, int peer) {
+    const auto& map = basalt::platform::hip_device_map;
+    return hipDeviceCanAccessPeer(access, map.physical(device), map.physical(peer));
+}
+inline cudaError_t cudaDeviceEnablePeerAccess(int peer, unsigned flags) {
+    return hipDeviceEnablePeerAccess(basalt::platform::hip_device_map.physical(peer), flags);
+}
+inline cudaError_t cudaMemcpyPeer(void* dst, int dst_device, const void* src, int src_device, size_t bytes) {
+    const auto& map = basalt::platform::hip_device_map;
+    return hipMemcpyPeer(dst, map.physical(dst_device), src, map.physical(src_device), bytes);
+}
+inline cudaError_t cudaMemcpyPeerAsync(void* dst, int dst_device, const void* src, int src_device,
+                                        size_t bytes, cudaStream_t stream = nullptr) {
+    const auto& map = basalt::platform::hip_device_map;
+    return hipMemcpyPeerAsync(dst, map.physical(dst_device), src, map.physical(src_device), bytes, stream);
+}
+
 inline cudaError_t cudaInitDevice(int device, unsigned int /*deviceFlags*/, unsigned int /*flags*/) {
     int prev = 0;
     const cudaError_t g = hipGetDevice(&prev);
-    const cudaError_t e = hipSetDevice(device);
+    const int physical = basalt::platform::hip_device_map.physical(device);
+    const cudaError_t e = hipSetDevice(physical);
     if (e != hipSuccess) return e;
     void* p = nullptr;
     const cudaError_t f = hipFree(p);
-    if (g == hipSuccess && prev != device) (void) hipSetDevice(prev);
+    if (g == hipSuccess && prev != physical) (void) hipSetDevice(prev);
     return f;
 }
 
