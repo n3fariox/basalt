@@ -110,8 +110,15 @@ using cudaFunction_t = hipFunction_t;
 // Runtime API mappings
 #define cudaMalloc hipMalloc
 #define cudaFree hipFree
-#define cudaMallocHost hipHostMalloc
-#define cudaHostAlloc hipHostMalloc
+// Pinned host memory is coherent (fine-grained): the engine's doorbells, records and abort words are host words that a
+// kernel polls or writes while the other side runs, and hipHostMalloc's default (HIP_HOST_COHERENT=0) lets the GPU
+// cache them, so a wait never sees the update.  CUDA's pinned memory is coherent.
+template <typename T>
+inline hipError_t basalt_host_alloc(T** p, size_t bytes, unsigned int flags = 0) {
+    return hipHostMalloc(reinterpret_cast<void**>(p), bytes, (flags & ~hipHostMallocNonCoherent) | hipHostMallocCoherent);
+}
+#define cudaMallocHost basalt_host_alloc
+#define cudaHostAlloc basalt_host_alloc
 #define cudaFreeHost hipHostFree
 #define cudaHostRegister hipHostRegister
 #define cudaHostUnregister hipHostUnregister
