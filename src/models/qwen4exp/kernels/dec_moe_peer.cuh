@@ -56,9 +56,13 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
     w.mdone_m = a.mix != nullptr ? a.mdone_m : nullptr;
     auto stamp = [&](int s, int i) {
         if (a.stamps_m != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+#if defined(BASALT_HIP)
+            a.stamps_m[s * 8 + i] = basalt_globaltimer_ns();
+#else
             unsigned long long t;
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
             a.stamps_m[s * 8 + i] = t;
+#endif
         }
     };
     for (int s = 0; s < a.steps; ++s) {
@@ -242,9 +246,13 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
             // an abort raised meanwhile: its own store past every ring may have landed first
             if (*(volatile unsigned int*) abort != 0u) *(volatile uint32_t*) a.done_m = 0xffffffffu;
             if (a.stamps_m != nullptr) {
+#if defined(BASALT_HIP)
+                a.stamps_m[s * 8 + 4] = basalt_globaltimer_ns();
+#else
                 unsigned long long t;
                 asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
                 a.stamps_m[s * 8 + 4] = t;
+#endif
             }
         }
         if (warm_next) dm_warm<TILE>(a, sm, xq, w_tok, w_layer, ring + 1u, wlog, wlist, served * (unsigned int) nb);

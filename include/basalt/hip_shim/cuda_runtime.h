@@ -55,6 +55,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaHostRegisterMapped hipHostRegisterMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaMemoryTypeHost hipMemoryTypeHost
+#define cudaMemoryTypeDevice hipMemoryTypeDevice
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
@@ -72,6 +73,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaDevAttrWarpSize hipDeviceAttributeWarpSize
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#define cudaDevAttrCooperativeLaunch hipDeviceAttributeCooperativeLaunch
 
 #ifndef __grid_constant__
 #define __grid_constant__
@@ -144,6 +146,17 @@ inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks,
 #define cudaPointerGetAttributes hipPointerGetAttributes
 #define cudaDriverGetVersion hipDriverGetVersion
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
+template <typename F>
+inline cudaError_t cudaLaunchKernel(F func, dim3 grid, dim3 block, void** args, size_t smem = 0,
+                                    cudaStream_t stream = nullptr) {
+    return hipLaunchKernel(reinterpret_cast<const void*>(func), grid, block, args, smem, stream);
+}
+template <typename F>
+inline cudaError_t cudaLaunchCooperativeKernel(F func, dim3 grid, dim3 block, void** args, size_t smem = 0,
+                                               cudaStream_t stream = nullptr) {
+    return hipLaunchCooperativeKernel(reinterpret_cast<const void*>(func), grid, block, args,
+                                      static_cast<unsigned>(smem), stream);
+}
 #define cudaGetLastError hipGetLastError
 #define cudaPeekAtLastError hipPeekAtLastError
 #define cudaGetErrorString hipGetErrorString
@@ -155,12 +168,14 @@ inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks,
 // cluster dimension other than 1x1x1 is refused rather than launched with different semantics.
 enum cudaLaunchAttributeID {
     cudaLaunchAttributeIgnore = 0,
+    cudaLaunchAttributeCooperative = 2,
     cudaLaunchAttributeClusterDimension = 4,
     cudaLaunchAttributeProgrammaticStreamSerialization = 6,
     cudaLaunchAttributePriority = 8,
 };
 union cudaLaunchAttributeValue {
     int programmaticStreamSerializationAllowed;
+    int cooperative;
     int priority;
     struct { unsigned x, y, z; } clusterDim;
     char pad[64];
@@ -180,8 +195,10 @@ struct cudaLaunchConfig_t {
 template <typename... Params, typename... Args>
 inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* config, void (*kernel)(Params...), Args&&... args) {
     if (!config || !kernel) return hipErrorInvalidValue;
+    bool cooperative = false;
     for (unsigned i = 0; i < config->numAttrs; ++i) {
         const auto& a = config->attrs[i];
+        if (a.id == cudaLaunchAttributeCooperative && a.val.cooperative) cooperative = true;
         if (a.id == cudaLaunchAttributeClusterDimension &&
             (a.val.clusterDim.x > 1 || a.val.clusterDim.y > 1 || a.val.clusterDim.z > 1))
             return hipErrorNotSupported;
@@ -192,8 +209,12 @@ inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* config, void (*k
     return std::apply(
         [&](auto&... v) {
             void* pointers[] = {static_cast<void*>(&v)..., nullptr};
-            return hipLaunchKernel(reinterpret_cast<const void*>(kernel), config->gridDim, config->blockDim,
-                                   pointers, config->dynamicSmemBytes, config->stream);
+            // a cooperative grid is co-resident (its blocks wait on each other), so it must launch as one
+            return cooperative ? hipLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel), config->gridDim,
+                                                            config->blockDim, pointers,
+                                                            static_cast<unsigned>(config->dynamicSmemBytes), config->stream)
+                               : hipLaunchKernel(reinterpret_cast<const void*>(kernel), config->gridDim, config->blockDim,
+                                                 pointers, config->dynamicSmemBytes, config->stream);
         },
         values);
 }

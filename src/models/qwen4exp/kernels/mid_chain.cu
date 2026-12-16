@@ -2,6 +2,9 @@
 //
 // Its own translation unit: the device code of dense_tc.cu / gdn_window.cu / hc_fused.cu (and the helpers of
 // attn_chain_kernel.cuh's phase code) without their host sides.  Built WITHOUT fast math, like them.
+// HIP: the chain is a persistent sm_90+ kernel built on TMA tensor maps and the fused hyper-connection read; RDNA has
+// neither, so the HIP build only carries the entry points and the decode keeps its separate kernels.
+#if !defined(BASALT_HIP)
 #define FZ_DEV_ONLY
 #include "hc_fused.cu"
 #define smem smem_dtc
@@ -752,3 +755,20 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 }
 
 }  // namespace basalt::kernels
+
+#else   // BASALT_HIP
+#include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/log.hpp"
+
+#include <cstdlib>
+
+namespace basalt::kernels {
+void mid_chain_init() {}
+bool mid_chain_supported(const MidChainArgs&) { return false; }
+int mid_chain_ring_slots(int, int, int) { return 0; }
+void mid_chain(const MidChainArgs&, void*) {
+    basalt::log::error("basalt", "mid_chain: the persistent mid chain needs TMA, which HIP does not have");
+    std::exit(1);
+}
+}  // namespace basalt::kernels
+#endif

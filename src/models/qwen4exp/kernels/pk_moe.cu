@@ -24,28 +24,48 @@ struct PkShared {
 
 // optional stage stamps (PkMoeArgs::trace): device nanosecond clock folded into min/max/sum slots
 __device__ __forceinline__ unsigned long long pk_now() {
+#if defined(BASALT_HIP)
+    return basalt_globaltimer_ns();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 __device__ __forceinline__ void pk_tmin(unsigned long long* t, int slot) { atomicMin(t + slot, pk_now()); }
 __device__ __forceinline__ void pk_tmax(unsigned long long* t, int slot) { atomicMax(t + slot, pk_now()); }
 
 __device__ __forceinline__ unsigned int ld_acquire_gpu(const unsigned int* p) {
     unsigned int v;
+#if defined(BASALT_HIP)
+    v = basalt_ld_acquire_gpu(p);
+#else
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 __device__ __forceinline__ void st_release_gpu(unsigned int* p, unsigned int v) {
+#if defined(BASALT_HIP)
+    basalt_st_release_gpu(p, v);
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ void red_release_add_gpu(unsigned int* p, unsigned int v) {
+#if defined(BASALT_HIP)
+    basalt_red_release_gpu(p, v);
+#else
     asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ unsigned int pk_arrive(unsigned int* p) {
     unsigned int v;
+#if defined(BASALT_HIP)
+    v = basalt_atom_add_acq_rel_gpu(p, 1u);
+#else
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 
@@ -120,7 +140,11 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
     if (tr) { pk_tmin(tr, PK_T_ENTRY_MIN); pk_tmax(tr, PK_T_ENTRY_MAX); }
     const uint32_t* s_grid = gu2::stage_grid<TG>(sm.grid, tid);
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
+#if defined(BASALT_HIP)
+        basalt_prefetch_l2(a.ptab + blockIdx.x * 16);
+#else
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+#endif
     pdl_wait();
     if (tr) { pk_tmin(tr, PK_T_WAIT_MIN); pk_tmax(tr, PK_T_WAIT_MAX); }
     pk_plan(sm, a, tid);
