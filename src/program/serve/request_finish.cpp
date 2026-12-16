@@ -176,7 +176,8 @@ Flow Request::complete() {
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
             if (basalt::core::diagnostics().decode_timing) {
-                sl.decode_timing.emplace();
+                sl.decode_timing = decltype(sl.decode_timing)::value_type{};   // not emplace(): clang (libstdc++ 16) holds
+                                                                               // the nested type not default-constructible
                 sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();
                 sl.decode_timing->first_tokens = sl.produced;
             }

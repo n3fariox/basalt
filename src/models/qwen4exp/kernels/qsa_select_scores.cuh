@@ -6,6 +6,9 @@
 #include "qsa_select_common.cuh"
 
 #include <cuda_runtime.h>
+#if defined(BASALT_HIP)
+#include <cuda_bf16.h>   // the HIP forms of its PTX conversions
+#endif
 
 #include <cstdint>
 

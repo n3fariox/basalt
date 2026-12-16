@@ -85,12 +85,16 @@ __global__ void __launch_bounds__(256, 2)
     // barrier), never the CTA. Both warps hold the pair's rows (lane L: key L%16), so no rows go through shared memory.
     // immediate barrier ids: a register id makes the compiler reserve all sixteen, one CTA an SM
     const auto pair_sync = [&]() {
+#if defined(BASALT_HIP)   // no named barriers: every pair runs the block-uniform stage loop, so the block barrier
+        __syncthreads();      // meets the same count in every wave
+#else
         switch (seq) {
             case 0: asm volatile("bar.sync 1, 64;\n" ::: "memory"); break;
             case 1: asm volatile("bar.sync 2, 64;\n" ::: "memory"); break;
             case 2: asm volatile("bar.sync 3, 64;\n" ::: "memory"); break;
             default: asm volatile("bar.sync 4, 64;\n" ::: "memory"); break;
         }
+#endif
     };
     const int first_key = seq * 16;
     // the stage's rows: the cell, then the page table (dependent loads), then the row. Each step is issued a stage

@@ -690,6 +690,11 @@ template <typename MaskT, typename T>
 __device__ __forceinline__ T _basalt_reduce_or_sync(MaskT mask, T value) {
     return ::__reduce_or_sync(static_cast<unsigned long long>(mask), value);
 }
+template <typename MaskT = unsigned long long>
+__device__ __forceinline__ void _basalt_syncwarp(MaskT mask = ~0ull) {
+    ::__syncwarp(static_cast<unsigned long long>(mask));
+}
+#define __syncwarp _basalt_syncwarp
 #define __reduce_add_sync _basalt_reduce_add_sync
 #define __reduce_min_sync _basalt_reduce_min_sync
 #define __reduce_max_sync _basalt_reduce_max_sync

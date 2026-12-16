@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 
+#if !defined(BASALT_HIP)
 namespace basalt::kernels {
 namespace {
 
@@ -381,3 +382,16 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
 }
 
 }  // namespace basalt::kernels
+#else   // BASALT_HIP: the read is built on thread-block clusters, which RDNA4 does not have
+namespace basalt::kernels {
+// false (the caller's BF16 read) for matrices without 8-bit copies; a read of 8-bit copies has no other form (the
+// BF16 matrices are dropped), so it stops the run instead of reading them
+bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t, int64_t, void*) {
+    if (n_tok < 1 || a == nullptr) return false;
+    Hc8View v;
+    if (!hc8_view(a[0].w_down, v)) return false;
+    basalt::log::error("basalt", "hc8_gr_read_multi: the 8-bit hyper-connection read needs clusters, which HIP does not have");
+    std::exit(1);
+}
+}  // namespace basalt::kernels
+#endif

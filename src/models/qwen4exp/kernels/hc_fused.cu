@@ -30,6 +30,10 @@
 #include <vector>
 #include "basalt/log.hpp"
 
+#if defined(BASALT_HIP)   // the fused read is TMA, mbarrier and cluster code: RDNA4 has none
+#include "hc_fused_hip.inc"
+#else
+
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
 // where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
@@ -448,3 +452,4 @@ void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
 
 #endif
 }  // namespace basalt::kernels
+#endif   // !BASALT_HIP

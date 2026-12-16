@@ -3,8 +3,10 @@
 // inside the host-side guard (FZ_DEV_ONLY unset).
 #pragma once
 
+#if !defined(BASALT_HIP)   // HIP: hc_fused_hip.inc includes the registry alone (G8 its own)
 #include "hc_fused_common.cuh"
 #include "hc_fused_prims.cuh"
+#endif
 
 #include "basalt/log.hpp"
 

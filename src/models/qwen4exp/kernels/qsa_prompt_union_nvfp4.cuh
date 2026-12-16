@@ -84,12 +84,16 @@ __global__ void __launch_bounds__(256, 2)
     __syncthreads();
 
     const auto pair_sync = [&]() {
+#if defined(BASALT_HIP)   // no named barriers: every pair runs the block-uniform stage loop, so the block barrier
+        __syncthreads();      // meets the same count in every wave
+#else
         switch (seq) {
             case 0: asm volatile("bar.sync 1, 64;\n" ::: "memory"); break;
             case 1: asm volatile("bar.sync 2, 64;\n" ::: "memory"); break;
             case 2: asm volatile("bar.sync 3, 64;\n" ::: "memory"); break;
             default: asm volatile("bar.sync 4, 64;\n" ::: "memory"); break;
         }
+#endif
     };
     const int first_key = seq * 16;
     constexpr int kNoCell = -2147483647 - 1;

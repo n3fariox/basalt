@@ -47,7 +47,13 @@ constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL 
 // The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an
 // older peer card compiles none of it, and the host side must not choose kind 1 there (the plain kernel
 // path below covers the same formats).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+// DM_TMA_BUILT: the TMA kernel exists on this build (sm_90+; never on HIP, which has no bulk copies or mbarriers)
+#if !defined(BASALT_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
+#define DM_TMA_BUILT 1
+#else
+#define DM_TMA_BUILT 0
+#endif
+#if DM_TMA_BUILT
 constexpr int kTmaGuRows = 8, kTmaDownRows = 32;
 
 constexpr int kDmTmaCap = 128;   // static shared-memory budget keeps TMA tables at 128 entries
@@ -309,7 +315,7 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
+#if DM_TMA_BUILT  // the TMA kernel exists on this build
 template<int TG, int TD>
 int dm_vram_tma_blocks() {
     static int known[64] = {};
