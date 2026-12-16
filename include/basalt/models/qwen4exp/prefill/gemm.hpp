@@ -130,6 +130,12 @@ private:
     float* nat_ = nullptr;        ///< native_bf16's FP32 products (bind_native)
     int64_t nat_elems_ = 0;
     static constexpr int kQ8_0 = 8;
+    // Q8_0 weights dequantized to FP16 and multiplied like the other GGUF types: on HIP, which has no int8 plane GEMM
+#if defined(BASALT_HIP)
+    static constexpr bool kQ8Dequant = true;
+#else
+    static constexpr bool kQ8Dequant = false;
+#endif
     /// X [T][K] (FP16) rounded into the bound plane as prefill/q8_gemm.hpp's activations.
     void q8_act(const uint16_t* X, int64_t T, int64_t K);
     /// The rows of a [N][K] Q8_0 matrix whose planes the scratch holds at once.

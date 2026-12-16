@@ -792,7 +792,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
     if (ldy <= 0) ldy = N;
-    if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi)
+    if (ggml_type == kQ8_0 && !kQ8Dequant) {   // the int8 tensor cores (q8_multi)
         const Q8Out o{W_blocks, N, Y, ldy};
         q8_multi(X, T, K, &o, 1, beta != 0.0f ? prefill::q8::Epilogue::Add : prefill::q8::Epilogue::Store);
         return;
@@ -846,6 +846,17 @@ prefill::q8::Segment Gemm::q8_planes(const void* W_blocks, int64_t r0, int64_t n
 
 void Gemm::q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n, prefill::q8::Epilogue epi) {
     if (T <= 0 || n <= 0) return;
+    if constexpr (kQ8Dequant) {
+        // HIP: no int8 plane GEMM (prefill_q8 is a stub there), so each output's Q8_0 rows are dequantized to FP16 and
+        // multiplied like every other GGUF type
+        for (int i = 0; i < n; ++i) {
+            const Q8Out& o = outs[i];
+            const int64_t ldy = o.ldy > 0 ? o.ldy : o.N;
+            if (epi == prefill::q8::Epilogue::StoreBF16) native_bf16(X, kQ8_0, o.W_blocks, static_cast<uint16_t*>(o.Y), T, o.N, K, ldy);
+            else native(X, kQ8_0, o.W_blocks, static_cast<float*>(o.Y), T, o.N, K, ldy, epi == prefill::q8::Epilogue::Add ? 1.0f : 0.0f);
+        }
+        return;
+    }
     q8_act(X, T, K);   // once for every output
     const bool bf = epi == prefill::q8::Epilogue::StoreBF16;
     const auto out_ptr = [&](const Q8Out& o, int64_t r0) {
@@ -912,7 +923,7 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
                        int64_t ldy) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
-    if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi), the BF16 rows written by the product itself
+    if (ggml_type == kQ8_0 && !kQ8Dequant) {   // the int8 tensor cores (q8_multi), the BF16 rows written by the product itself
         const Q8Out o{W_blocks, N, Y, ldy};
         q8_multi(X, T, K, &o, 1, prefill::q8::Epilogue::StoreBF16);
         return;
