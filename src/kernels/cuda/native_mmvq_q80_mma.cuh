@@ -203,6 +203,8 @@ __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, con
     }
 #elif defined(__CUDA_ARCH__)
     __trap();
+#elif defined(__HIP_DEVICE_COMPILE__)   // HIP: no body; mmvq_mma_sms() keeps it unlaunched
+    __trap();
 #endif
 }
 

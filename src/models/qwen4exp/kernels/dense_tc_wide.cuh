@@ -161,7 +161,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
             issue(i + nslot);
         }
     }
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no body, trap
     __trap();
 #endif
 }
@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
             issue(i + nslot);
         }
     }
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no body, trap
     __trap();
 #endif
 }

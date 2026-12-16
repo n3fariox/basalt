@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
                     w.row_scales != nullptr ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
             }
         }
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no body, trap
     __trap();
 #endif
 }
@@ -417,6 +417,23 @@ int sm_count() {
 void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap) {
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
+#if defined(BASALT_HIP)
+    // HIP: native_q8p_chain_kernel is int8 MMA with no RDNA body, so a wider window runs as gemv calls of up to 3
+    // columns (each column's sum in the same order at any width; x and y advance by whole columns)
+    if (ncols > 3) {
+        const int nb = n_in / 32;
+        for (int c0 = 0; c0 < ncols; c0 += 3) {
+            const Q81Block* xc[3];
+            float* yc[3];
+            for (int i = 0; i < n_seg && i < 3; ++i) {
+                xc[i] = x[i] + (size_t) c0 * nb;
+                yc[i] = y[i] + (size_t) c0 * n_out[i];
+            }
+            launch_q8p_chain(w, row0, n_out, xc, yc, n_seg, n_in, ncols - c0 < 3 ? ncols - c0 : 3, s, softcap);
+        }
+        return;
+    }
+#endif
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
     if (ncols > 16) {

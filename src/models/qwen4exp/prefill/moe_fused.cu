@@ -346,6 +346,8 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
                 }
         }
     }
+#elif defined(__HIP_DEVICE_COMPILE__)   // HIP: no body; the host gates keep it unlaunched
+    __trap();
 #endif
 }
 
@@ -392,7 +394,11 @@ const DevInfo& dev_info() {
 }  // namespace
 
 bool built() { return true; }
+#if defined(BASALT_HIP)
+bool available() { return false; }   // the fused expert kernels have no RDNA body (sm_80+ only): MMQ instead
+#else
 bool available() { return dev_info().cc >= 80; }
+#endif
 // The fused prompt kernels run wherever they are available.
 bool enabled() { return available(); }
 bool requested() { return available(); }

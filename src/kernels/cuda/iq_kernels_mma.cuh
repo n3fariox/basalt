@@ -227,7 +227,7 @@ __global__ void __launch_bounds__(256, 2) native_gu_mma_kernel(const unsigned lo
             __syncthreads();   // the ring and the entries are free for the next pass
         }
     }
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no body, trap
     __trap();   // the host launches it only where device code for the tensor-core instructions was built
 #endif
 }
@@ -416,7 +416,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3s_mma_kernel(const uint8_t* __
             y[(size_t) col * n_out + row0 + row] = d0 + d1;
         }
     }
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no body, trap
     __trap();   // the host launches it only where device code for the tensor-core instructions was built
 #endif
 }

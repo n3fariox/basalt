@@ -269,7 +269,7 @@ __global__ void __launch_bounds__(256, 2) native_iq4_xs_mma_kernel(const IQ4XSBl
             y[(size_t) col * n_out + row0 + row] = d0 + d1;
         }
     }
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no body, trap
     __trap();   // the host launches it only where device code for int8 MMA was built
 #endif
 }

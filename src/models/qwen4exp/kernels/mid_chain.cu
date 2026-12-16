@@ -570,6 +570,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
     }
 #undef STP
+#elif defined(__HIP_DEVICE_COMPILE__)   // HIP: no body; the host gates keep it unlaunched
+    __trap();
 #endif
 }
 

@@ -166,7 +166,7 @@ native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Bloc
     }
     __syncthreads();
     wide_reduce_epilogue<NTILES, 128>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no body, trap
     __trap();
 #endif
 }
@@ -341,7 +341,7 @@ native_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4
     }
     __syncthreads();
     wide_reduce_epilogue<NTILES, 256>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no body, trap
     __trap();
 #endif
 }

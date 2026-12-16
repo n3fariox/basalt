@@ -252,6 +252,8 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                 }
         }
     }
+#elif defined(__HIP_DEVICE_COMPILE__)   // HIP: no body; the host gates keep it unlaunched
+    __trap();
 #endif
 }
 }  // namespace

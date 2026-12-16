@@ -328,6 +328,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         __syncthreads();                                        // the item is done with every buffer; misc[1]
         w = misc[1];
     }
+#elif defined(__HIP_DEVICE_COMPILE__)   // HIP: no body; the host gates keep it unlaunched
+    __trap();
 #endif
 }
 }  // namespace
