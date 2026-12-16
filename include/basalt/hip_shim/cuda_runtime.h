@@ -511,6 +511,39 @@ __device__ __forceinline__ void basalt_cp_async_zfill(void* smem, const void* gm
     for (int i = 0; i < BYTES; ++i) d[i] = i < src_bytes ? s[i] : 0;
 }
 
+// mbarrier.{init,arrive,try_wait.parity}.shared::cta.b64 in one 32-bit LDS word: bit 31 the phase, bits 15..30 the
+// arrival count, bits 0..14 the arrivals still pending (counts up to 32767). The last arrival of a phase reloads the
+// pending count and flips the phase. try_wait.parity P succeeds once the phase of parity P has completed, that is once
+// the current phase bit differs from P. Arrival releases and the wait acquires at workgroup scope. cp.async's
+// mbarrier arrival is a plain arrival here: basalt_cp_async has already landed its bytes.
+__device__ __forceinline__ void basalt_mbar_init(void* bar, unsigned count) {
+    __hip_atomic_store(static_cast<unsigned*>(bar), (count << 15) | count, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_WORKGROUP);
+}
+__device__ __forceinline__ void basalt_mbar_arrive(void* bar) {
+    unsigned* w = static_cast<unsigned*>(bar);
+    unsigned old = __hip_atomic_load(w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP), next;
+    do {
+        const unsigned pending = old & 0x7fffu, count = (old >> 15) & 0xffffu;
+        next = pending > 1 ? old - 1 : ((old ^ 0x80000000u) & ~0x7fffu) | count;
+    } while (!__hip_atomic_compare_exchange_weak(w, &old, next, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED,
+                                                 __HIP_MEMORY_SCOPE_WORKGROUP));
+}
+__device__ __forceinline__ void basalt_mbar_wait(void* bar, unsigned parity) {
+    const unsigned* w = static_cast<const unsigned*>(bar);
+    while ((__hip_atomic_load(w, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP) >> 31) == (parity & 1u))
+        __builtin_amdgcn_s_sleep(1);
+}
+
+// movmatrix.sync.aligned.m8n8.trans.b16 (wave32, all 32 lanes): lane (g, t) = (lane / 4, lane % 4) holds X[g][2t],
+// X[g][2t+1] and gets X[2t][g] (low half) and X[2t+1][g] (high half); X[r][c] is lane 4r + c/2's half c % 2.
+__device__ __forceinline__ unsigned basalt_movmatrix_trans_b16(unsigned v) {
+    const int lane = static_cast<int>(__lane_id()) & 31, g = lane >> 2, t = lane & 3, sh = (g & 1) * 16;
+    const unsigned a = static_cast<unsigned>(__shfl(static_cast<int>(v), 8 * t + (g >> 1), 32));
+    const unsigned b = static_cast<unsigned>(__shfl(static_cast<int>(v), 8 * t + 4 + (g >> 1), 32));
+    return ((a >> sh) & 0xffffu) | (((b >> sh) & 0xffffu) << 16);
+}
+
 // %globaltimer in nanoseconds. RDNA's constant-rate REALTIME counter runs at 100 MHz on gfx11/gfx12;
 // the CUDA callers use it for spin-wait timeouts only.
 __device__ __forceinline__ unsigned long long basalt_globaltimer_ns() {

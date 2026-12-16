@@ -9,8 +9,10 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 
+#if !defined(BASALT_HIP)
 #include <cublasLt.h>
 #include <cublas_v2.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -36,6 +38,127 @@
 
 
 namespace basalt::prefill {
+#if defined(BASALT_HIP)
+// HIP has no cuBLAS here (the Windows package would have to carry rocBLAS and its kernel library), so the product is
+// an in-tree kernel: Y[t, n] = beta Y[t, n] + sum_k X[t, k] W[n, k], 16-bit inputs widened to FP32, FP32 sums in k order
+// per output.  A plain shared-memory tiling: correct first; RDNA4's WMMA is the fast form still to come.
+namespace {
+
+constexpr int kTile = 64, kTk = 16, kThreads = 256;   // 64 x 64 outputs a block, 4 x 4 a thread, k in steps of 16
+
+template<bool BF16>
+__device__ __forceinline__ float widen(uint16_t v) {
+    if constexpr (BF16) return __uint_as_float((uint32_t) v << 16);
+    else return __half2float(__ushort_as_half(v));
+}
+
+template<bool BF16>
+__global__ void __launch_bounds__(kThreads) gemm_xwt_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+                                                            float* __restrict__ Y, int64_t T, int64_t N, int64_t K,
+                                                            int64_t ldy, float beta) {
+    __shared__ float xs[kTk][kTile + 1], ws[kTk][kTile + 1];
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const int64_t t0 = (int64_t) blockIdx.y * kTile, n0 = (int64_t) blockIdx.x * kTile;
+    float acc[4][4] = {};
+    for (int64_t k0 = 0; k0 < K; k0 += kTk) {
+        for (int i = threadIdx.x; i < kTk * kTile; i += kThreads) {   // a row's 16 k values from consecutive threads
+            const int r = i / kTk, k = i % kTk;
+            const int64_t kk = k0 + k;
+            const int64_t t = t0 + r, n = n0 + r;
+            xs[k][r] = t < T && kk < K ? widen<BF16>(X[t * K + kk]) : 0.0f;
+            ws[k][r] = n < N && kk < K ? widen<BF16>(W[n * K + kk]) : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kTk; ++k) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { a[i] = xs[k][ty + 16 * i]; b[i] = ws[k][tx + 16 * i]; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t t = t0 + ty + 16 * i;
+        if (t >= T) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t n = n0 + tx + 16 * j;
+            if (n >= N) continue;
+            float* y = Y + t * ldy + n;
+            *y = beta != 0.0f ? fmaf(beta, *y, acc[i][j]) : acc[i][j];   // beta 0 never reads Y
+        }
+    }
+}
+
+}  // namespace
+
+bool Gemm::prepare_handle(std::string&) { return true; }
+void Gemm::warm_ple_products(int64_t) {}   // no cuBLAS algorithms to pin
+
+Gemm::~Gemm() {
+    if (!external_) {
+        if (scratch_) cudaFree(scratch_);
+        if (workspace_) cudaFree(workspace_);
+    }
+}
+
+bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
+                         std::string&) {
+    stream_ = stream;
+    external_ = true;
+    workspace_ = workspace;
+    ws_bytes_ = ws_bytes;
+    scratch_ = scratch;
+    scratch_elems_ = scratch_elems;
+    return true;
+}
+
+void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
+    scratch_ = scratch;
+    scratch_elems_ = scratch_elems;
+    workspace_ = workspace;
+    ws_bytes_ = ws_bytes;
+}
+
+bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
+    stream_ = stream;
+    if (scratch_elems > 0) {
+        if (const cudaError_t e = cudaMalloc((void**) &scratch_, (size_t) scratch_elems * 2); e != cudaSuccess) {
+            err = "prefill gemm: dequant scratch of " + std::to_string(scratch_elems * 2 >> 20) + " MiB: " +
+                  cudaGetErrorString(e);
+            return false;
+        }
+    }
+    scratch_elems_ = scratch_elems;
+    return true;
+}
+
+void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                float beta) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    product(CUDA_R_16BF, X, W, Y, T, N, K, ldy, beta, "gemm_xwt bf16");
+}
+
+void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                   float beta, const char* what) {
+    const dim3 grid((unsigned) ((N + kTile - 1) / kTile), (unsigned) ((T + kTile - 1) / kTile));
+    if (type == CUDA_R_16BF)
+        gemm_xwt_kernel<true><<<grid, kThreads, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, beta);
+    else
+        gemm_xwt_kernel<false><<<grid, kThreads, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, beta);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        basalt::log::error("basalt", "prefill gemm: %s: %s", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+#else   // CUDA: cuBLAS
 namespace {
 
 void ck(cublasStatus_t s, const char* what) {
@@ -571,6 +694,8 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
        what);
 }
 
+#endif   // BASALT_HIP
+
 void Gemm::i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n, prefill::i8::Epilogue epi) {
     if (T <= 0 || n <= 0) return;
     if (prefill::i8::plane_bytes(T, K) > i8_act_bytes_) {
@@ -622,6 +747,9 @@ void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int
 }
 
 void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, int64_t K) {
+#if defined(BASALT_HIP)   // no thin MMA kernel: one product per segment
+    for (int i = 0; i < n; ++i) bf16_w(X, segs[i].W, segs[i].Y, T, segs[i].N, K, segs[i].ldy);
+#else
     bool one_launch = n >= 1 && n <= 3;
     for (int i = 0; one_launch && i < n; ++i) {
         basalt::kernels::Hc8View v;
@@ -643,6 +771,7 @@ void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, 
         basalt::log::error("basalt", "prefill gemm: thin products: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+#endif
 }
 
 const uint16_t* Gemm::bf16_rows(const uint16_t* W, int64_t N, int64_t K) {

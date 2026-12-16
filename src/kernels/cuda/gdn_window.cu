@@ -22,6 +22,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include "basalt/log.hpp"
 
 namespace cg = cooperative_groups;
@@ -40,7 +41,11 @@ struct Q81 {
 
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
     float r;
+#if defined(BASALT_HIP)
+    r = __fdividef(a, b);
+#else
     asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+#endif
     return r;
 }
 
@@ -82,9 +87,13 @@ __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const fl
 // per-phase %globaltimer of each block's thread 0 (a bench hook; null in the engine)
 __device__ __forceinline__ void stamp(const DecRecArgs& a, int i) {
     if (a.stamps == nullptr || threadIdx.x != 0) return;
+#if defined(BASALT_HIP)
+    a.stamps[blockIdx.x * 10 + i] = basalt_globaltimer_ns();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     a.stamps[blockIdx.x * 10 + i] = t;
+#endif
 }
 
 // the rows a kernel of MAXT rows keeps in shared memory: 8 up to 8 rows (one layout for every narrow window), else MAXT
@@ -192,13 +201,22 @@ __device__ __forceinline__ float sq32(float v) {
 // The block's barrier.  SUB: only threads [0, S) of a larger block run the head (named barrier 1).
 template<bool SUB>
 __device__ __forceinline__ void rec_sync() {
+#if defined(BASALT_HIP)
+    // no named barriers on RDNA: the sub-block form (the peer tier's mixer item) is not available
+    if (SUB) __trap();
+    else __syncthreads();
+#else
     if (SUB) asm volatile("bar.sync 1, %0;" ::"n"(S) : "memory");
     else __syncthreads();
+#endif
 }
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
 // instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#if defined(BASALT_HIP)
+#define DM_REC_NO_CLUSTERS 1   // RDNA has no thread-block clusters
+using DmRecClusterPtr = void*;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
 #define DM_REC_NO_CLUSTERS 1
 using DmRecClusterPtr = void*;
 #else
@@ -236,10 +254,16 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     for (int i = tid; i < 2 * 32 * NJ; i += S) {   // the alpha/beta rows into shared memory
         const int r = i / (32 * NJ), k = i % (32 * NJ);
         const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
+#if defined(BASALT_HIP)
+        basalt_cp_async<16>(&sm.wab[r][k], src);
+#else
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
                      "l"(src) : "memory");
+#endif
     }
+#if !defined(BASALT_HIP)
     asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
     [[maybe_unused]] const float gam = a.gamma[col];   // read by the norm, which a build below sm_90 does not compile
     stamp(a, 1);
     if (a.early_trigger) pdl_launch_dependents();   // the out projection may stage its weights (a no-op below sm_90)
@@ -247,7 +271,11 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     // predecessor passed its own wait on the hc read), so they are computed while the projections still run
     {
         const float dt = a.dt[gh], sa = a.ssm_a[gh];
+#if defined(BASALT_HIP)
+
+#else
         asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
         rec_sync<SUB>();
         if constexpr (SPLIT) {   // a token per warp
             for (int t = rg; t < T; t += RG) {
@@ -437,7 +465,12 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
         }
     }
-    if constexpr (!SPLIT) {
+#if defined(BASALT_HIP)
+    constexpr bool kStateOut = true;   // HIP's dec_gdn_rec runs the split kernel, which then writes the commit's state
+#else
+    constexpr bool kStateOut = !SPLIT;
+#endif
+    if constexpr (kStateOut) {
         if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
             float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
@@ -460,6 +493,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
             }
         }
+    }
+    if constexpr (!SPLIT) {
 #if !DM_REC_NO_CLUSTERS
         // every rank's sums of squares, pushed into every rank's shared memory (every rank has started: the gates' barrier)
         // before one cluster barrier
@@ -549,14 +584,22 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#endif  // !DM_REC_NO_CLUSTERS
+#if !DM_REC_NO_CLUSTERS || defined(BASALT_HIP)   // HIP has no clusters but runs these split kernels
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+#if defined(BASALT_HIP)
+    basalt_cp_async<4>(dst, src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_async_wait() {
+#if !defined(BASALT_HIP)   // HIP: basalt_cp_async copies synchronously
     asm volatile("cp.async.commit_group;" ::: "memory");
     asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
 }
 
 // dec_gdn_rec_seg_split's first kernel: every segment's conv1d + SiLU, once per channel, with the q/k L2 norm and
@@ -801,7 +844,7 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
+#endif  // !DM_REC_NO_CLUSTERS || BASALT_HIP
 
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
@@ -847,9 +890,39 @@ static void by_width(int n_embd, int max_t, L launch) {
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
+#if !defined(BASALT_HIP)
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
-template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+#endif
+template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+
+#if defined(BASALT_HIP)
+// HIP runs dec_gdn_rec / dec_gdn_rec_seg as their split kernels plus dec_gdn_rec_norm (the same bits, no clusters).
+// The raw output goes to a.o, else a.y (read, then written, by one thread), else to this per-device scratch, which also
+// holds dec_gdn_rec_seg's gates.  The scratch only grows; growing it during a graph capture allocates in relaxed
+// capture mode, and any allocation stays valid for the captured graph.  Launches sharing a device share the scratch:
+// they must be ordered (one stream, as the decode records them).
+static float* hip_rec_scratch(size_t floats) {
+    struct Buf { float* p = nullptr; size_t n = 0; };
+    static Buf bufs[16];
+    static std::mutex mu;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    Buf& b = bufs[dev];
+    if (b.n >= floats) return b.p;
+    hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
+    (void) hipThreadExchangeStreamCaptureMode(&mode);
+    float* p = nullptr;
+    const bool ok = cudaMalloc((void**) &p, floats * sizeof(float)) == cudaSuccess;
+    (void) hipThreadExchangeStreamCaptureMode(&mode);
+    if (!ok) return nullptr;
+    // the old buffer may still be referenced by a captured graph or pending work: it is kept, not freed
+    b.p = p;
+    b.n = floats;
+    return p;
+}
+#endif
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
@@ -860,6 +933,19 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+#if defined(BASALT_HIP)
+    // no clusters: the split kernel (which also writes state_out here), then the gated norm
+    (void) grid; (void) block; (void) s;
+    DecRecArgs b = a;
+    if (!b.o) b.o = b.y ? b.y : hip_rec_scratch((size_t) n_tok * mapped_heads(a) * S);
+    if (!b.o) {
+        basalt::log::error("basalt", "dec_gdn_rec: no device memory for the HIP recurrence's output");
+        std::exit(1);
+    }
+    dec_gdn_rec_split(b, n_tok, stream);
+    dec_gdn_rec_norm(b, n_tok, stream);
+    return;
+#else
     if (n_tok > 16 && a.n_embd == 5120) {
         constexpr size_t smem = sizeof(RecSmem<20, 32>);
         static bool attr_set = false;
@@ -871,6 +957,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     } else {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -884,7 +971,43 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     }
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+#if defined(BASALT_HIP)
+    // no clusters: the window's gates, then the split kernel per segment and the gated norm (dec_gdn_rec_seg_split).
+    // The gates cover window rows [0, n_rows), so every row needs its table entry: the `dst` form lists first rows only.
+    if (dst != nullptr) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg: HIP supports the one-entry-per-row table only");
+        std::exit(1);
+    }
+    const size_t o_floats = a.o || a.y ? 0 : (size_t) n_rows * a.h_v * S;
+    float* scratch = hip_rec_scratch(o_floats + (size_t) 2 * n_rows * a.h_v);
+    if (!scratch) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg: no device memory for the HIP recurrence's scratch");
+        std::exit(1);
+    }
+    DecRecArgs b = a;
+    if (!b.o) b.o = b.y ? b.y : scratch;
+    float* gates = scratch + o_floats;
+    // the kernels directly: dec_gdn_gates / dec_gdn_rec_seg_split cap a window at 2 kDecMaxT rows, the cluster kernel
+    // does not (segments of up to kDecMaxT rows each), and neither kernel needs the cap
+    const dim3 ggrid((unsigned) a.h_v, (unsigned) ((n_rows + 3) / 4));
+    if (a.n_embd == 5120) launch_pdl(gates_kernel<20>, ggrid, dim3(128), 0, s, b, n_rows, gates);
+    else if (a.n_embd == 2048) launch_pdl(gates_kernel<8>, ggrid, dim3(128), 0, s, b, n_rows, gates);
+    else launch_pdl(gates_kernel<10>, ggrid, dim3(128), 0, s, b, n_rows, gates);
+    (void) grid; (void) block;
+    const auto launch = [&](auto conv, auto rec) {
+        launch_pdl(conv, dim3((unsigned) (a.h_k + a.h_v), (unsigned) n_rows), dim3(S), 0, s, b, rows, state_off,
+                   (const SegDst*) nullptr, (size_t) 0, (size_t) 0, (const float*) gates, n_rows);
+        launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, b, rows, state_off,
+                   (const SegDst*) nullptr, (size_t) 0, (size_t) 0, (const float*) gates, n_rows);
+    };
+    if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2>);
+    else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4>);
+    else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8>);
+    else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16>);
+    dec_gdn_rec_norm(b, n_rows, stream);
+#else
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 }

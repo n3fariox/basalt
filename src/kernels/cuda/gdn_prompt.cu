@@ -54,16 +54,54 @@ __host__ __device__ constexpr int fragment_index(int row, int col) {
 }
 
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+#if defined(BASALT_HIP)
+__device__ __forceinline__ float ex2(float x) { return __builtin_amdgcn_exp2f(x); }
+#else
 __device__ __forceinline__ float ex2(float x) {
     float y;
     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
+#endif
+#if defined(BASALT_HIP)
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {   // cvt.rn.bf16x2.f32: hi in the upper half
+    return ((uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(hi)) << 16) |
+           (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(lo));
+}
+#else
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
     uint32_t out;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(__float_as_uint(hi)), "r"(__float_as_uint(lo)));
     return out;
 }
+#endif
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, unsigned a) {
+    uint32_t r[2];
+    basalt_ldmatrix_b16_lds<2, false>(r, a);
+    r0 = r[0]; r1 = r[1];
+}
+__device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    uint32_t r[4];
+    basalt_ldmatrix_b16_lds<4, false>(r, a);
+    r0 = r[0]; r1 = r[1]; r2 = r[2]; r3 = r[3];
+}
+__device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    uint32_t r[4];
+    basalt_ldmatrix_b16_lds<4, true>(r, a);
+    r0 = r[0]; r1 = r[1]; r2 = r[2]; r3 = r[3];
+}
+__device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                         unsigned b1) {
+    basalt_mma_m16n8k16_bf16(c, a0, a1, a2, a3, b0, b1, c[0], c[1], c[2], c[3]);
+}
+__device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                         unsigned b1) {
+    basalt_mma_m16n8k8_tf32(c, a0, a1, a2, a3, b0, b1, c[0], c[1], c[2], c[3]);
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) { basalt_cp_async_zfill<16>(dst, src, bytes); }
+__device__ __forceinline__ void cp8(void* dst, const void* src, int bytes) { basalt_cp_async_zfill<8>(dst, src, bytes); }
+#else
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
 }
@@ -92,6 +130,7 @@ __device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1
 __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
 }
+#endif
 // FP32 or BF16 activations (a dense prompt chunk passes BF16 rows, a caller on the FP32 path FP32)
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
 __device__ __forceinline__ float ld1(const __nv_bfloat16* p) { return __bfloat162float(*p); }
@@ -286,6 +325,13 @@ template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
     else return row * DV + col;
 }
 
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) { basalt_mbar_init(b, count); }
+__device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) { basalt_mbar_wait(b, parity); }
+__device__ __forceinline__ void mbar_arrive(uint64_t* b) { basalt_mbar_arrive(b); }
+__device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) { basalt_mbar_arrive(b); }
+__device__ __forceinline__ unsigned movmatrix_t(unsigned pair) { return basalt_movmatrix_trans_b16(pair); }
+#else
 __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
 }
@@ -310,6 +356,7 @@ __device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
     return v;
 }
+#endif
 // The 8 x 8 transpose of an accumulator pair, FP32 kept: the two 16-bit halves move separately.  Lane (g, t) holding
 // X[g][2t], X[g][2t+1] gets X[2t][g] (lo) and X[2t+1][g] (hi).
 __device__ __forceinline__ void transpose_fp32(float x, float y, float& lo, float& hi) {
@@ -488,7 +535,9 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
+#if !defined(BASALT_HIP)   // HIP: the barrier words are plain LDS, published by the block barrier that follows
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
