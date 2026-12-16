@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(256) qproj_half_kernel(const uint8_t* __restri
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem_qh[];
     qproj_half_block<TYPE>((int) blockIdx.x, (int) gridDim.x, half, half == 1, smem_qh, w, x, y, n_in, n_out, ncols);
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP: no sm_90 body
     __trap();
 #endif
 }

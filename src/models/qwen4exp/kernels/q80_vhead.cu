@@ -58,7 +58,11 @@ constexpr unsigned long long kPubWaitNs = 2000000ull;     // a share waits this 
 constexpr unsigned long long kLinkWaitNs = 200000000ull;  // either card waits this long for the other's input or list
 __device__ __forceinline__ unsigned long long dm_now_ns() {
     unsigned long long t;
+#if defined(BASALT_HIP)
+    t = basalt_globaltimer_ns();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 

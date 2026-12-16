@@ -14,6 +14,7 @@
 #include "basalt/platform/hip_device_map.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <tuple>
 #include <type_traits>
 
 // Types
@@ -58,6 +59,8 @@ using cudaFunction_t = hipFunction_t;
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
+#define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
+#define cudaSharedmemCarveoutMaxShared 100
 
 // Device attributes
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
@@ -127,6 +130,9 @@ inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, F func) {
 }
 template <typename F>
 inline cudaError_t cudaFuncSetAttribute(F func, cudaFuncAttribute attr, int value) {
+    // The carveout is a scheduling hint with no RDNA counterpart; refusing it would leave a sticky error
+    // that the callers' later launch checks would report as a kernel failure.
+    if (attr == hipFuncAttributePreferredSharedMemoryCarveout) return hipSuccess;
     return hipFuncSetAttribute(reinterpret_cast<const void*>(func), attr, value);
 }
 template <typename F>
@@ -139,7 +145,84 @@ inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks,
 #define cudaDriverGetVersion hipDriverGetVersion
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #define cudaGetLastError hipGetLastError
+#define cudaPeekAtLastError hipPeekAtLastError
 #define cudaGetErrorString hipGetErrorString
+#define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
+
+// cudaLaunchKernelEx. HIP has no programmatic dependent launch: that attribute is dropped, so the kernel
+// starts after its predecessor completes (the ordering PDL kernels already wait for). Device-side
+// griddepcontrol helpers compile to nothing for HIP. Thread-block clusters do not exist on RDNA, so a
+// cluster dimension other than 1x1x1 is refused rather than launched with different semantics.
+enum cudaLaunchAttributeID {
+    cudaLaunchAttributeIgnore = 0,
+    cudaLaunchAttributeClusterDimension = 4,
+    cudaLaunchAttributeProgrammaticStreamSerialization = 6,
+    cudaLaunchAttributePriority = 8,
+};
+union cudaLaunchAttributeValue {
+    int programmaticStreamSerializationAllowed;
+    int priority;
+    struct { unsigned x, y, z; } clusterDim;
+    char pad[64];
+};
+struct cudaLaunchAttribute {
+    cudaLaunchAttributeID id;
+    cudaLaunchAttributeValue val;
+};
+struct cudaLaunchConfig_t {
+    dim3 gridDim;
+    dim3 blockDim;
+    size_t dynamicSmemBytes = 0;
+    cudaStream_t stream = nullptr;
+    cudaLaunchAttribute* attrs = nullptr;
+    unsigned int numAttrs = 0;
+};
+template <typename... Params, typename... Args>
+inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* config, void (*kernel)(Params...), Args&&... args) {
+    if (!config || !kernel) return hipErrorInvalidValue;
+    for (unsigned i = 0; i < config->numAttrs; ++i) {
+        const auto& a = config->attrs[i];
+        if (a.id == cudaLaunchAttributeClusterDimension &&
+            (a.val.clusterDim.x > 1 || a.val.clusterDim.y > 1 || a.val.clusterDim.z > 1))
+            return hipErrorNotSupported;
+    }
+    // the arguments converted to the kernel's parameter types, passed by address (no <<<>>>: host-only
+    // translation units include this header too)
+    std::tuple<std::decay_t<Params>...> values(static_cast<Params>(args)...);
+    return std::apply(
+        [&](auto&... v) {
+            void* pointers[] = {static_cast<void*>(&v)..., nullptr};
+            return hipLaunchKernel(reinterpret_cast<const void*>(kernel), config->gridDim, config->blockDim,
+                                   pointers, config->dynamicSmemBytes, config->stream);
+        },
+        values);
+}
+template <typename F>
+inline cudaError_t cudaOccupancyMaxActiveClusters(int* clusters, F, const cudaLaunchConfig_t*) {
+    if (clusters) *clusters = 0;
+    return hipErrorNotSupported;
+}
+
+// __device__ symbols: HIP takes the symbol's address where CUDA takes the symbol itself.
+template <typename T>
+inline cudaError_t cudaGetSymbolAddress(void** ptr, const T& symbol) {
+    return hipGetSymbolAddress(ptr, HIP_SYMBOL(symbol));
+}
+template <typename T>
+inline cudaError_t cudaMemcpyToSymbol(const T& symbol, const void* src, size_t bytes, size_t offset = 0,
+                                      cudaMemcpyKind kind = hipMemcpyHostToDevice) {
+    return hipMemcpyToSymbol(HIP_SYMBOL(symbol), src, bytes, offset, kind);
+}
+template <typename T>
+inline cudaError_t cudaMemcpyToSymbolAsync(const T& symbol, const void* src, size_t bytes, size_t offset,
+                                           cudaMemcpyKind kind, cudaStream_t stream = nullptr) {
+    return hipMemcpyToSymbolAsync(HIP_SYMBOL(symbol), src, bytes, offset, kind, stream);
+}
+template <typename T>
+inline cudaError_t cudaMemcpyFromSymbol(void* dst, const T& symbol, size_t bytes, size_t offset = 0,
+                                        cudaMemcpyKind kind = hipMemcpyDeviceToHost) {
+    return hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), bytes, offset, kind);
+}
 
 // HIP discovery initializes the runtime, so changing visibility afterwards cannot renumber it.
 inline cudaError_t cudaGetDeviceCount(int* count) {
@@ -235,6 +318,170 @@ __device__ __forceinline__ T __ldcs(const T* ptr) {
     return *ptr;
 }
 
+// __ldcv: "cache volatile" - every load re-reads memory, so it observes writes from peers, the host or
+// other grids. Scalars use system-scope relaxed atomics; vectors are read word by word the same way,
+// which is how the CUDA callers poll float4 rows (each word carries its own tag).
+template <typename T>
+__device__ __forceinline__ T __ldcv(const T* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    static_assert(sizeof(T) % 4 == 0 || sizeof(T) <= 2, "__ldcv: unsupported size");
+    if constexpr (sizeof(T) == 1 || sizeof(T) == 2) {
+        return *reinterpret_cast<const volatile T*>(ptr);
+    } else if constexpr (sizeof(T) == 8 && alignof(T) >= 8) {
+        return __builtin_bit_cast(T, __scoped_atomic_load_n(reinterpret_cast<const uint64_t*>(ptr), __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+    } else {
+        struct Words { uint32_t w[sizeof(T) / 4]; } out;
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(ptr);
+#pragma unroll
+        for (unsigned i = 0; i < sizeof(T) / 4; ++i)
+            out.w[i] = __scoped_atomic_load_n(src + i, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+        return __builtin_bit_cast(T, out);
+    }
+#else
+    return *ptr;
+#endif
+}
+
+// Streaming store hints carry no semantics; a plain store is the same result.
+template <typename T>
+__device__ __forceinline__ void __stcs(T* ptr, T value) { *ptr = value; }
+template <typename T>
+__device__ __forceinline__ void __stcg(T* ptr, T value) { *ptr = value; }
+template <typename T>
+__device__ __forceinline__ void __stwt(T* ptr, T value) { *ptr = value; }
+
+// Shared-window address of a __shared__ pointer (what PTX takes as a 32-bit .shared operand).
+__device__ __forceinline__ size_t __cvta_generic_to_shared(const void* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<size_t>(reinterpret_cast<uintptr_t>((__attribute__((address_space(3))) const void*) ptr));
+#else
+    return reinterpret_cast<size_t>(ptr);
+#endif
+}
+
+__device__ __forceinline__ unsigned int __vabs4(unsigned int a) {
+    unsigned int res = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int v = static_cast<int8_t>((a >> (8 * i)) & 0xffu);
+        v = v < 0 ? -v : v;   // -128 stays 0x80, as in CUDA
+        res |= (static_cast<unsigned int>(v) & 0xffu) << (8 * i);
+    }
+    return res;
+}
+
+__device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigned int b) {
+    unsigned int res = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (((a >> (8 * i)) & 0xffu) == ((b >> (8 * i)) & 0xffu)) res |= 0xffu << (8 * i);
+    }
+    return res;
+}
+
+// PTX memory-order idioms: ld.acquire/st.release/red.release/atom.acq_rel at .gpu or .sys scope.
+__device__ __forceinline__ unsigned basalt_ld_acquire_gpu(const unsigned* p) {
+    return __scoped_atomic_load_n(p, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+}
+__device__ __forceinline__ unsigned basalt_ld_acquire_sys(const unsigned* p) {
+    return __scoped_atomic_load_n(p, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ void basalt_st_release_gpu(unsigned* p, unsigned v) {
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+}
+__device__ __forceinline__ void basalt_red_release_gpu(unsigned* p, unsigned v) {
+    (void) __scoped_atomic_fetch_add(p, v, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+}
+__device__ __forceinline__ unsigned basalt_atom_add_acq_rel_gpu(unsigned* p, unsigned v) {
+    return __scoped_atomic_fetch_add(p, v, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+}
+__device__ __forceinline__ unsigned long long basalt_ld_relaxed_gpu(const unsigned long long* p) {
+    return __scoped_atomic_load_n(p, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+}
+__device__ __forceinline__ void basalt_st_relaxed_gpu(unsigned long long* p, unsigned long long v) {
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+}
+// OCML has no directed-rounding square root. sqrt is correctly rounded to nearest, so the rounded-up
+// result is s itself when s*s >= x (checked exactly with an fma), else the next double above it.
+__device__ __forceinline__ double _basalt_dsqrt_ru(double x) {
+    const double s = sqrt(x);
+    if (!(x > 0.0) || __builtin_isinf(x)) return s;
+    return fma(s, s, -x) >= 0.0 ? s : nextafter(s, __builtin_inf());
+}
+__device__ __forceinline__ double _basalt_dsqrt_rd(double x) {
+    const double s = sqrt(x);
+    if (!(x > 0.0) || __builtin_isinf(x)) return s;
+    return fma(s, s, -x) <= 0.0 ? s : nextafter(s, 0.0);
+}
+#define __dsqrt_ru _basalt_dsqrt_ru
+#define __dsqrt_rd _basalt_dsqrt_rd
+
+// With OCML_BASIC_ROUNDED_OPERATIONS (set by the HIP build), the division and square-root intrinsics
+// below name OCML functions the device libraries do not ship, and the link fails. HIP's / and sqrt are
+// already correctly rounded to nearest (no fast math), so those are the _rn forms. The directed
+// divisions round the nearest quotient once more, by the sign of its exact residual a - q*b.
+template <typename T>
+__device__ __forceinline__ T _basalt_div_dir(T a, T b, bool up) {
+    const T q = a / b;
+    if (!__builtin_isfinite(q) || q == T(0) || !__builtin_isfinite(a) || !__builtin_isfinite(b)) return q;
+    const T r = fma(-q, b, a);              // exact: true quotient - q has the sign of r / b
+    const bool above = (r > T(0)) == (b > T(0)) && r != T(0);
+    const bool below = (r > T(0)) != (b > T(0)) && r != T(0);
+    if (up && above) return nextafter(q, T(__builtin_inf()));
+    if (!up && below) return nextafter(q, T(-__builtin_inf()));
+    return q;
+}
+__device__ __forceinline__ float _basalt_fdiv_rn(float a, float b) { return a / b; }
+__device__ __forceinline__ double _basalt_ddiv_rn(double a, double b) { return a / b; }
+__device__ __forceinline__ float _basalt_fsqrt_rn(float x) { return __builtin_sqrtf(x); }
+__device__ __forceinline__ double _basalt_dsqrt_rn(double x) { return __builtin_sqrt(x); }
+__device__ __forceinline__ float _basalt_frcp_rn(float x) { return 1.0f / x; }
+__device__ __forceinline__ float _basalt_fdiv_ru(float a, float b) { return _basalt_div_dir(a, b, true); }
+__device__ __forceinline__ float _basalt_fdiv_rd(float a, float b) { return _basalt_div_dir(a, b, false); }
+__device__ __forceinline__ double _basalt_ddiv_ru(double a, double b) { return _basalt_div_dir(a, b, true); }
+__device__ __forceinline__ double _basalt_ddiv_rd(double a, double b) { return _basalt_div_dir(a, b, false); }
+#define __fdiv_rn _basalt_fdiv_rn
+#define __ddiv_rn _basalt_ddiv_rn
+#define __fsqrt_rn _basalt_fsqrt_rn
+#define __dsqrt_rn _basalt_dsqrt_rn
+#define __frcp_rn _basalt_frcp_rn
+#define __fdiv_ru _basalt_fdiv_ru
+#define __fdiv_rd _basalt_fdiv_rd
+#define __ddiv_ru _basalt_ddiv_ru
+#define __ddiv_rd _basalt_ddiv_rd
+
+// prefetch.global.L2 / cp.async.bulk.prefetch: a hint with no semantics.
+__device__ __forceinline__ void basalt_prefetch_l2(const void*) {}
+
+// cp.async.{ca,cg}.shared.global: done synchronously, so the copy has landed before any commit/wait and
+// cp.async.commit_group / wait_group / wait_all become no-ops. Callers still __syncthreads() before other
+// threads read the tile, exactly as the CUDA code requires. Slower (no overlap) but the same results.
+template <int BYTES>
+__device__ __forceinline__ void basalt_cp_async(void* smem, const void* gmem) {
+    static_assert(BYTES == 4 || BYTES == 8 || BYTES == 16, "cp.async copies 4, 8 or 16 bytes");
+    if constexpr (BYTES == 16) *reinterpret_cast<int4*>(smem) = *reinterpret_cast<const int4*>(gmem);
+    else if constexpr (BYTES == 8) *reinterpret_cast<int2*>(smem) = *reinterpret_cast<const int2*>(gmem);
+    else *reinterpret_cast<int*>(smem) = *reinterpret_cast<const int*>(gmem);
+}
+// The zero-filling form (cp.async ... src_size): copies src_bytes, zero-fills the rest of BYTES.
+template <int BYTES>
+__device__ __forceinline__ void basalt_cp_async_zfill(void* smem, const void* gmem, int src_bytes) {
+    if (src_bytes >= BYTES) { basalt_cp_async<BYTES>(smem, gmem); return; }
+    auto* d = static_cast<unsigned char*>(smem);
+    const auto* s = static_cast<const unsigned char*>(gmem);
+    for (int i = 0; i < BYTES; ++i) d[i] = i < src_bytes ? s[i] : 0;
+}
+
+// %globaltimer in nanoseconds. RDNA's constant-rate REALTIME counter runs at 100 MHz on gfx11/gfx12;
+// the CUDA callers use it for spin-wait timeouts only.
+__device__ __forceinline__ unsigned long long basalt_globaltimer_ns() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<unsigned long long>(__builtin_readsteadycounter()) * 10ull;
+#else
+    return 0ull;
+#endif
+}
+
 __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
     unsigned int res = 0u;
 #pragma unroll
@@ -319,6 +566,27 @@ template <typename MaskT, typename T>
 __device__ __forceinline__ unsigned long long _basalt_match_any_sync(MaskT mask, T value) {
     return ::__match_any_sync(static_cast<unsigned long long>(mask), value);
 }
+// CUDA's warp reductions take a 32-bit mask; HIP's insist on 64 bits.
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_add_sync(MaskT mask, T value) {
+    return ::__reduce_add_sync(static_cast<unsigned long long>(mask), value);
+}
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_min_sync(MaskT mask, T value) {
+    return ::__reduce_min_sync(static_cast<unsigned long long>(mask), value);
+}
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_max_sync(MaskT mask, T value) {
+    return ::__reduce_max_sync(static_cast<unsigned long long>(mask), value);
+}
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_or_sync(MaskT mask, T value) {
+    return ::__reduce_or_sync(static_cast<unsigned long long>(mask), value);
+}
+#define __reduce_add_sync _basalt_reduce_add_sync
+#define __reduce_min_sync _basalt_reduce_min_sync
+#define __reduce_max_sync _basalt_reduce_max_sync
+#define __reduce_or_sync _basalt_reduce_or_sync
 #define __shfl_sync _basalt_shfl_sync
 #define __shfl_up_sync _basalt_shfl_up_sync
 #define __shfl_down_sync _basalt_shfl_down_sync
@@ -328,3 +596,5 @@ __device__ __forceinline__ unsigned long long _basalt_match_any_sync(MaskT mask,
 #define __any_sync _basalt_any_sync
 #define __match_any_sync _basalt_match_any_sync
 #endif
+
+#include "basalt/hip_shim/mma_emu.h"
