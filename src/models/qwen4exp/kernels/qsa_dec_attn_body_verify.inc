@@ -510,8 +510,19 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
 // The launch shapes (a row's arithmetic is the same in each): a one-row call takes one row a block with six helper warps
 // and all four tiles of a span staged at once; a wider call two rows a block (one sequence's whole-prefix rows share
 // the tiles), one tile staged ahead.
+#if defined(BASALT_HIP)
+// RDNA4 has 64 KiB of LDS a workgroup: four INT8 tiles staged (VSmem<4>, ~85 KiB) do not fit, one does (~34 KiB, the
+// wide call's staging; the ring takes any depth, and HIP's cp.async stand-in is synchronous, so depth buys no overlap)
+constexpr int VNW_ONE = 8, VSTG_ONE = 1;
+#else
 constexpr int VNW_ONE = 8, VSTG_ONE = 4;
+#endif
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
+#if defined(BASALT_HIP)
+static_assert(sizeof(VSmemOf<VSTG_ONE, false>) <= 64 * 1024 && sizeof(VSmemOf<VSTG_ONE, true>) <= 64 * 1024 &&
+                  sizeof(VSmemOf<VSTG_WIDE, false>) <= 64 * 1024 && sizeof(VSmemOf<VSTG_WIDE, true>) <= 64 * 1024,
+              "verify_attn: past RDNA4's 64 KiB of LDS");
+#endif
 template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
