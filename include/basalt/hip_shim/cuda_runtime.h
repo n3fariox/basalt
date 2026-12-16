@@ -7,6 +7,12 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hip/library_types.h>
+// the CUDA library data types (cuBLAS's names), as HIP spells them
+using cudaDataType_t = hipDataType;
+#define CUDA_R_16F HIP_R_16F
+#define CUDA_R_16BF HIP_R_16BF
+#define CUDA_R_32F HIP_R_32F
 #ifdef __noinline__
 #undef __noinline__
 #endif
@@ -65,6 +71,14 @@ using cudaFunction_t = hipFunction_t;
 
 // Device attributes
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
+#define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
+#define cudaGraphUpload hipGraphUpload
+#define cudaGraphCreate hipGraphCreate
+#define cudaGraphInstantiateFlagUseNodePriority hipGraphInstantiateFlagUseNodePriority
+#define cudaStreamLegacy hipStreamLegacy
+#define cudaDeviceScheduleSpin hipDeviceScheduleSpin
+#define cudaDeviceMapHost hipDeviceMapHost
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
 #define cudaDevAttrGlobalMemoryBusWidth hipDeviceAttributeMemoryBusWidth
@@ -128,7 +142,11 @@ inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph
 #define cudaGraphLaunch hipGraphLaunch
 template <typename F>
 inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, F func) {
-    return hipFuncGetAttributes(attr, reinterpret_cast<const void*>(func));
+    const hipError_t e = hipFuncGetAttributes(attr, reinterpret_cast<const void*>(func));
+    // ptxVersion / binaryVersion are CUDA's "this kernel has its sm_80+ / sm_90+ body" tests; under HIP those bodies
+    // are compiled out, so they read 0 here and every such gate takes its non-CUDA path
+    if (e == hipSuccess && attr != nullptr) { attr->ptxVersion = 0; attr->binaryVersion = 0; }
+    return e;
 }
 template <typename F>
 inline cudaError_t cudaFuncSetAttribute(F func, cudaFuncAttribute attr, int value) {
