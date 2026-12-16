@@ -32,11 +32,8 @@ struct QsaAttnPools {
     const uint8_t* k_q80 = nullptr;     ///< k8v5 Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     const uint8_t* v_q51 = nullptr;     ///< k8v5 Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     const int32_t* page_table = nullptr;
-<<<<<<< HEAD
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16)
-=======
     int64_t logical_pages = 0, physical_pages = 0;
->>>>>>> da8076621 (qwen4: connect paged HIP attention to decode entry points)
 };
 
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
