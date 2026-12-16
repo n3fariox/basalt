@@ -38,6 +38,18 @@ __device__ __forceinline__ int dot_s8(uint32_t a, uint32_t b, int c) {
 #endif
 }
 
+__device__ __forceinline__ int dot_u8s8(uint32_t a, uint32_t b, int c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(false, static_cast<int>(a), true, static_cast<int>(b), c, false);
+#else
+    int r = c;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        r += static_cast<int>((a >> (8 * i)) & 0xffu) * static_cast<int>(static_cast<int8_t>(b >> (8 * i)));
+    return r;
+#endif
+}
+
 __device__ __forceinline__ float dot_f16(uint32_t a, uint32_t b, float c) {
     const __half2 x = __builtin_bit_cast(__half2, a), y = __builtin_bit_cast(__half2, b);
     c = fmaf(__low2float(x), __low2float(y), c);
@@ -88,6 +100,15 @@ __device__ __forceinline__ void basalt_mma_m16n8k32_s8(int (&d)[4], uint32_t a0,
     basalt::hip_mma::mma_core<2>(d, a, b, c, basalt::hip_mma::dot_s8);
 }
 
+// mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 (A unsigned, B signed)
+__device__ __forceinline__ void basalt_mma_m16n8k32_u8s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2,
+                                                         uint32_t a3, uint32_t b0, uint32_t b1, int c0 = 0, int c1 = 0,
+                                                         int c2 = 0, int c3 = 0) {
+    const uint32_t a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1};
+    const int c[4] = {c0, c1, c2, c3};
+    basalt::hip_mma::mma_core<2>(d, a, b, c, basalt::hip_mma::dot_u8s8);
+}
+
 // mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32
 __device__ __forceinline__ void basalt_mma_m16n8k16_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0,
                                                        int c0 = 0, int c1 = 0, int c2 = 0, int c3 = 0) {
@@ -103,6 +124,21 @@ __device__ __forceinline__ void basalt_mma_m16n8k16_f16(float (&d)[4], uint32_t 
     const uint32_t a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1};
     const float c[4] = {c0, c1, c2, c3};
     basalt::hip_mma::mma_core<2>(d, a, b, c, basalt::hip_mma::dot_f16);
+}
+
+// mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16: the products summed in FP32, rounded once to each FP16 output
+// (PTX leaves the f16 accumulation's internal precision unspecified). c / d: two packed half2 words per lane,
+// word 0 = row g cols 2t, 2t+1; word 1 = row g+8 the same cols.
+__device__ __forceinline__ void basalt_mma_m16n8k16_f16f16(uint32_t (&d)[2], uint32_t a0, uint32_t a1, uint32_t a2,
+                                                           uint32_t a3, uint32_t b0, uint32_t b1, uint32_t c0,
+                                                           uint32_t c1) {
+    const uint32_t a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1};
+    const __half2 h0 = __builtin_bit_cast(__half2, c0), h1 = __builtin_bit_cast(__half2, c1);
+    const float c[4] = {__low2float(h0), __high2float(h0), __low2float(h1), __high2float(h1)};
+    float r[4];
+    basalt::hip_mma::mma_core<2>(r, a, b, c, basalt::hip_mma::dot_f16);
+    d[0] = __builtin_bit_cast(uint32_t, __floats2half2_rn(r[0], r[1]));
+    d[1] = __builtin_bit_cast(uint32_t, __floats2half2_rn(r[2], r[3]));
 }
 
 // mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32

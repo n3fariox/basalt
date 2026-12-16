@@ -42,7 +42,11 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
         bool ok = true;
         unsigned int v, spins = 0;
         while (true) {
+#if defined(BASALT_HIP)
+            (v) = __scoped_atomic_load_n(reinterpret_cast<const unsigned*>((bar)), __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+#else
             asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
+#endif
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;

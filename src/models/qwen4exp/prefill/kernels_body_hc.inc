@@ -73,20 +73,36 @@ static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mi
 
 __device__ __forceinline__ void um_cp16(void* smem, const void* gmem, bool valid) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+#if defined(BASALT_HIP)
+    basalt_cp_async_zfill<16>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((sa)))), (gmem), static_cast<int>((valid ? 16 : 0)));
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#endif
 }
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void um_commit() { (void) 0; }
+#else
 __device__ __forceinline__ void um_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+#endif
 __device__ __forceinline__ void um_ldsm4(uint32_t (&r)[4], const void* smem) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+#if defined(BASALT_HIP)
+    do { uint32_t _r[4]; basalt_ldmatrix_b16_lds<4, false>(_r, static_cast<unsigned>((sa))); (r[0]) = _r[0]; (r[1]) = _r[1]; (r[2]) = _r[2]; (r[3]) = _r[3]; } while (0);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(sa));
+#endif
 }
 __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(BASALT_HIP)
+    do { float _d[4]; basalt_mma_m16n8k16_bf16(_d, (a[0]), (a[1]), (a[2]), (a[3]), (b0), (b1), (d[0]), (d[1]), (d[2]), (d[3])); (d[0]) = _d[0]; (d[1]) = _d[1]; (d[2]) = _d[2]; (d[3]) = _d[3]; } while (0);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // a tile row (UM_BK bf16) is four 16-byte chunks, the chunk index XORed with the row's bits 1-2 so that the eight rows
 // of an ldmatrix read sit in distinct banks
@@ -124,7 +140,11 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     for (int i = 0; i < 2; ++i) {
         const int id = tid + i * 256;
         const int64_t t = t0 + (id >> 2);
+#if defined(BASALT_HIP)
+        if (t < T) basalt_prefetch_l2((R + t * D + (id & 3) * N + d0));
+#else
         if (t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
+#endif
     }
     float acc[2][HC][2][4];
 #pragma unroll
@@ -139,7 +159,11 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
 #pragma unroll 1
     for (int kt = 0; kt < UM_KT; ++kt) {
+#if defined(BASALT_HIP)
+        (void) 0;
+#else
         asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
+#endif
         __syncthreads();
         if (kt + UM_ST - 1 < UM_KT) load((kt + UM_ST - 1) % UM_ST, kt + UM_ST - 1);
         else um_commit();
@@ -217,10 +241,14 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
 constexpr int UQ_KT = LR / 2 / UM_BK;
 static_assert(LR % (2 * UM_BK) == 0 && UQ_KT >= UM_ST - 1, "gr_up_mix_q tiles");
 __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(BASALT_HIP)
+    do { int _d[4]; basalt_mma_m16n8k32_s8(_d, (a[0]), (a[1]), (a[2]), (a[3]), (b0), (b1), (d[0]), (d[1]), (d[2]), (d[3])); (d[0]) = _d[0]; (d[1]) = _d[1]; (d[2]) = _d[2]; (d[3]) = _d[3]; } while (0);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -272,7 +300,11 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
     for (int i = 0; i < 2; ++i) {
         const int id = tid + i * 256;
         const int64_t t = t0 + (id >> 2);
+#if defined(BASALT_HIP)
+        if (t < T) basalt_prefetch_l2((R + t * D + (id & 3) * N + d0));
+#else
         if (t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
+#endif
     }
     using Acc = std::conditional_t<F8, float, int>;
     Acc acc[2][HC][2][4];
@@ -288,7 +320,11 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
 #pragma unroll 1
     for (int kt = 0; kt < UQ_KT; ++kt) {
+#if defined(BASALT_HIP)
+        (void) 0;
+#else
         asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
+#endif
         __syncthreads();
         if (kt + UM_ST - 1 < UQ_KT) load((kt + UM_ST - 1) % UM_ST, kt + UM_ST - 1);
         else um_commit();

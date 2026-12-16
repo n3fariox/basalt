@@ -61,31 +61,59 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) 
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
     uint64_t p;
+#if defined(BASALT_HIP)
+    (p) = 0;
+#else
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+#endif
     return p;
 }
 // (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
     (void) pol;
+#if defined(BASALT_HIP)
+    basalt_cp_async<8>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((smem_u32(dst))))), (src));
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+#if defined(BASALT_HIP)
+    basalt_cp_async<16>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((smem_u32(dst))))), (src));
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#endif
 }
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_commit() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+#endif
 template<int N>
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_wait() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+#endif
 
 template<bool BF>
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     if constexpr (BF)
+#if defined(BASALT_HIP)
+        do { float _d[4]; basalt_mma_m16n8k16_bf16(_d, (a[0]), (a[1]), (a[2]), (a[3]), (b0), (b1), (d[0]), (d[1]), (d[2]), (d[3])); (d[0]) = _d[0]; (d[1]) = _d[1]; (d[2]) = _d[2]; (d[3]) = _d[3]; } while (0);
+#else
         asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
     else
+#if defined(BASALT_HIP)
+        do { float _d[4]; basalt_mma_m16n8k16_f16(_d, (a[0]), (a[1]), (a[2]), (a[3]), (b0), (b1), (d[0]), (d[1]), (d[2]), (d[3])); (d[0]) = _d[0]; (d[1]) = _d[1]; (d[2]) = _d[2]; (d[3]) = _d[3]; } while (0);
+#else
         asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // e2m1x8_f16x2 and e4m3x4_f16x2 live in kernels/cuda/fp4_cvt.cuh (namespace basalt::kernels, visible from xt)

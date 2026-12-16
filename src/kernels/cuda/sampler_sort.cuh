@@ -90,7 +90,13 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
 // reports lanes of warp 0 arriving apart.  The non-aligned form is defined for divergent lanes and orders memory
 // the same way.
 constexpr int kTailBarrier = 1;
+#if defined(BASALT_HIP)
+// HIP: warps 0 and 1 are the block's only live waves when they meet here (the others have returned), and AMD's block
+// barrier counts only waves that have not ended: the block barrier is the pair's
+__device__ __forceinline__ void tail_pair_sync() { __syncthreads(); }
+#else
 __device__ __forceinline__ void tail_pair_sync() { asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
+#endif
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients

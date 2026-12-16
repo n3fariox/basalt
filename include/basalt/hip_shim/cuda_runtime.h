@@ -78,6 +78,8 @@ using cudaFunction_t = hipFunction_t;
 #define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
 #define cudaStreamCaptureMode hipStreamCaptureMode
 #define cudaEventRecordExternal hipEventRecordExternal
+#define cudaEventRecordWithFlags hipEventRecordWithFlags
+#define cudaEventWaitExternal hipEventWaitExternal
 #define cudaEventBlockingSync hipEventBlockingSync
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
 #define cudaErrorStreamCaptureInvalidated hipErrorStreamCaptureInvalidated
@@ -558,6 +560,14 @@ __device__ __forceinline__ void basalt_mbar_wait(void* bar, unsigned parity) {
     const unsigned* w = static_cast<const unsigned*>(bar);
     while ((__hip_atomic_load(w, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP) >> 31) == (parity & 1u))
         __builtin_amdgcn_s_sleep(1);
+}
+
+// cvt.rna.tf32.f32: round to nearest, ties away from zero, at the 10-bit tf32 mantissa (low 13 bits cleared).
+// Inf and NaN keep their class (the carry cannot reach the exponent from a NaN's payload being cleared first).
+__device__ __forceinline__ uint32_t basalt_cvt_rna_tf32(float f) {
+    const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7f800000u) == 0x7f800000u) return (u & 0x7fffffu) ? 0x7fffffffu : u;   // NaN canonical, Inf kept
+    return (u + 0x1000u) & 0xffffe000u;
 }
 
 // movmatrix.sync.aligned.m8n8.trans.b16 (wave32, all 32 lanes): lane (g, t) = (lane / 4, lane % 4) holds X[g][2t],

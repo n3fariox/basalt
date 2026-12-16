@@ -115,11 +115,23 @@ struct XorTree<C, 0> {
 };
 
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+#if defined(BASALT_HIP)
+    basalt_cp_async<16>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>(((unsigned) __cvta_generic_to_shared(dst))))), (src));
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+#endif
 }
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_async_commit() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+#endif
 template <int N>
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_async_wait() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+#endif
 
 // Block scores with the queries in registers (a lane holds its four dims of every head and query), a warp per key
 // block: the dot products of all NQ queries go through one transposed butterfly (XorTree) with no branch between the

@@ -54,7 +54,11 @@ struct DmWatch {
 
 __device__ __forceinline__ unsigned long long dm_now() {
     unsigned long long t;
+#if defined(BASALT_HIP)
+    (t) = basalt_globaltimer_ns();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 

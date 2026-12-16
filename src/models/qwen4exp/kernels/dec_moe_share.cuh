@@ -109,7 +109,11 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
         if (k > 0) __syncthreads();              // stage (k - 1) is consumed: refill it
         if (tid == 0) {
             // the warps read the stage with generic loads; the refill is an async-proxy write
+#if defined(BASALT_HIP)
+            (void) 0;
+#else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             issue(k + kTmaStages - 1);
         }
         const int st = (base + k) % kTmaStages;

@@ -288,8 +288,12 @@ struct I8Mats {
 };
 __device__ __forceinline__ uint4 i8_stream16(const void* p) {
     uint4 v;
+#if defined(BASALT_HIP)
+    do { unsigned _v[4]; __builtin_memcpy(_v, reinterpret_cast<const void*>((p)), sizeof(_v)); (v.x) = _v[0]; (v.y) = _v[1]; (v.z) = _v[2]; (v.w) = _v[3]; } while (0);
+#else
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#endif
     return v;
 }
 // SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait

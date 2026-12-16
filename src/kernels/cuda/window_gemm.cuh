@@ -72,25 +72,49 @@ template <int F, int P> __device__ __forceinline__ int swz(int r) {
 
 template <int N> __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
+#if defined(BASALT_HIP)
+    if constexpr (N == 16) basalt_cp_async<16>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((s)))), (gmem));
+#else
     if constexpr (N == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+#endif
+#if defined(BASALT_HIP)
+    else basalt_cp_async<(N)>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((s)))), (gmem));
+#else
     else asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+#endif
 }
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_commit() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+#endif
+#if defined(BASALT_HIP)
+template <int N> __device__ __forceinline__ void cp_wait() { (void) 0; }
+#else
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+#endif
 
 __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                     unsigned b1) {
+#if defined(BASALT_HIP)
+    do { float _d[4]; basalt_mma_m16n8k16_bf16(_d, (a0), (a1), (a2), (a3), (b0), (b1), (d[0]), (d[1]), (d[2]), (d[3])); (d[0]) = _d[0]; (d[1]) = _d[1]; (d[2]) = _d[2]; (d[3]) = _d[3]; } while (0);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
                  "{%0, %1, %2, %3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 // two int8 (the low 16 bits of x, the low byte the lower half) as bf16x2, exact
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
     const float f1 = __int_as_float(0x4B000000 | (((x >> 8) ^ 0x80u) & 0xffu)) - 8388736.0f;
     unsigned h;
+#if defined(BASALT_HIP)
+    (h) = static_cast<uint32_t>(__builtin_bit_cast(unsigned short, __float2bfloat16_rn((f0)))) | (static_cast<uint32_t>(__builtin_bit_cast(unsigned short, __float2bfloat16_rn((f1)))) << 16);
+#else
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(f1), "f"(f0));
+#endif
     return h;
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
@@ -100,7 +124,11 @@ __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;
+#if defined(BASALT_HIP)
+    do { unsigned _v[4]; __builtin_memcpy(_v, reinterpret_cast<const void*>((p)), sizeof(_v)); (v.x) = _v[0]; (v.y) = _v[1]; (v.z) = _v[2]; (v.w) = _v[3]; } while (0);
+#else
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#endif
     return v;
 }
 

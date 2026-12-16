@@ -1081,7 +1081,11 @@ __global__ void __launch_bounds__(256, DoubleBuf ? 8 : 12) nvfp4_moe_down_fp8_ke
 
     const float sc = reinterpret_cast<const float*>(base + (size_t) e * stride + tail_off)[2] * 2.0f;
     int tid_e = tid;
+#if defined(BASALT_HIP)
+    (void) 0;
+#else
     asm volatile("" : "+v"(tid_e));
+#endif
     const int e_warp = tid_e >> 5, e_lane = tid_e & 31;
     const int e_l16 = e_lane & 15, e_hi_l = e_lane >> 4;
     const int e_wm = e_warp >> 1, e_wn = e_warp & 1;

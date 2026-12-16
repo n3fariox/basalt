@@ -239,15 +239,27 @@ __device__ __forceinline__ uint32_t* ctl_word(CommitCtl* c, int set, int which) 
 }
 __device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {
     uint32_t v;
+#if defined(BASALT_HIP)
+    (v) = __scoped_atomic_load_n(reinterpret_cast<const unsigned*>((p)), __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+#else
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 __device__ __forceinline__ void st_release(uint32_t* p, uint32_t v) {
+#if defined(BASALT_HIP)
+    __scoped_atomic_store_n(reinterpret_cast<unsigned*>((p)), static_cast<unsigned>((v)), __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned long long globaltimer() {
     unsigned long long t;
+#if defined(BASALT_HIP)
+    (t) = basalt_globaltimer_ns();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 // Block-wide wait until *p == want, bounded (wait_abort.hpp): a commit that never ran sets the abort word and the
@@ -473,7 +485,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
+#if defined(BASALT_HIP)
+                basalt_prefetch_l2((src));
+#else
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
+#endif
                 last = src + (take & ~15ull) - 16;
             }
             o += take;

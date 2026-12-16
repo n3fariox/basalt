@@ -489,7 +489,11 @@ void ple_hist_scatter(float* const* slots, const float* work, const SegRow* rows
 // a GPU timestamp (ns, %globaltimer) into buf[i] - the verify window's stage profiler
 namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
     unsigned long long t;
+#if defined(BASALT_HIP)
+    (t) = basalt_globaltimer_ns();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     buf[i] = t;
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {

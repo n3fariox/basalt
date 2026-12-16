@@ -79,42 +79,90 @@ __device__ __forceinline__ void rowq_emit(const RowQ& rq, const uint16_t* o16, i
 __device__ __forceinline__ int swz(int row, int col) { return col ^ ((row & 7) << 3); }   // halves
 __device__ __forceinline__ unsigned saddr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#if defined(BASALT_HIP)
+    basalt_cp_async<16>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((saddr(dst))))), (src));
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(saddr(dst)), "l"(src));
+#endif
 }
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
+#if defined(BASALT_HIP)
+    basalt_cp_async<8>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((saddr(dst))))), (src));
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(saddr(dst)), "l"(src));
+#endif
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
+#if defined(BASALT_HIP)
+    basalt_cp_async<4>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((saddr(dst))))), (src));
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(saddr(dst)), "l"(src));
+#endif
 }
 __device__ __forceinline__ void cp8_zfill(void* dst, const void* src, bool valid) {
+#if defined(BASALT_HIP)
+    basalt_cp_async_zfill<8>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((saddr(dst))))), (src), static_cast<int>((valid ? 8 : 0)));
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(saddr(dst)), "l"(src), "r"(valid ? 8 : 0));
+#endif
 }
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_commit() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+#endif
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_wait0() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
+#endif
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_wait1() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
+#endif
 __device__ __forceinline__ void ldsm_x2(unsigned& a, unsigned& b, unsigned addr) {
+#if defined(BASALT_HIP)
+    do { uint32_t _r[2]; basalt_ldmatrix_b16_lds<2, false>(_r, static_cast<unsigned>((addr))); (a) = _r[0]; (b) = _r[1]; } while (0);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4(unsigned* r, unsigned addr) {
+#if defined(BASALT_HIP)
+    do { uint32_t _r[4]; basalt_ldmatrix_b16_lds<4, false>(_r, static_cast<unsigned>((addr))); (r[0]) = _r[0]; (r[1]) = _r[1]; (r[2]) = _r[2]; (r[3]) = _r[3]; } while (0);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4_t(unsigned* r, unsigned addr) {
+#if defined(BASALT_HIP)
+    do { uint32_t _r[4]; basalt_ldmatrix_b16_lds<4, true>(_r, static_cast<unsigned>((addr))); (r[0]) = _r[0]; (r[1]) = _r[1]; (r[2]) = _r[2]; (r[3]) = _r[3]; } while (0);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr));
+#endif
 }
 __device__ __forceinline__ void mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+#if defined(BASALT_HIP)
+    do { float _d[4]; basalt_mma_m16n8k16_f16(_d, (a[0]), (a[1]), (a[2]), (a[3]), (b0), (b1), (c[0]), (c[1]), (c[2]), (c[3])); (c[0]) = _d[0]; (c[1]) = _d[1]; (c[2]) = _d[2]; (c[3]) = _d[3]; } while (0);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ float ex2(float x) {
     float y;
+#if defined(BASALT_HIP)
+    (y) = __builtin_amdgcn_exp2f((x));
+#else
     asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+#endif
     return y;
 }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {

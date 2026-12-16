@@ -339,7 +339,11 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     for (int r = 0; r < R; ++r) {
         first_weight[r] = t < npairs ? wr[r][t] : 0u;
         for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
+#if defined(BASALT_HIP)
+            basalt_prefetch_l2((wr[r] + pair));
+#else
             asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+#endif
     }
     pdl_wait();
     __shared__ float partials[R][NT][32];

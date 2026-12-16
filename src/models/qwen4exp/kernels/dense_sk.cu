@@ -154,24 +154,48 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
 // each block is one m16n8k32 per fragment.  The dot leaves the MMA biased by 1.5 * 2^23 (its accumulator input), so the
 // float it is in is one subtraction away and exact (|dot| <= 32 * 127 * 127 < 2^22).
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(BASALT_HIP)
+    do { int _d[4]; basalt_mma_m16n8k32_s8(_d, (a[0]), (a[1]), (a[2]), (a[3]), (b0), (b1), (c[0]), (c[1]), (c[2]), (c[3])); (c[0]) = _d[0]; (c[1]) = _d[1]; (c[2]) = _d[2]; (c[3]) = _d[3]; } while (0);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
     const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+#if defined(BASALT_HIP)
+    do { uint32_t _r[4]; basalt_ldmatrix_b16_lds<4, false>(_r, static_cast<unsigned>((a))); (r[0]) = _r[0]; (r[1]) = _r[1]; (r[2]) = _r[2]; (r[3]) = _r[3]; } while (0);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#if defined(BASALT_HIP)
+    basalt_cp_async<16>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>(((unsigned) __cvta_generic_to_shared(dst))))), (src));
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#endif
 }
 __device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) {   // zero-filled when !valid
+#if defined(BASALT_HIP)
+    basalt_cp_async_zfill<16>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>(((unsigned) __cvta_generic_to_shared(dst))))), (src), static_cast<int>((valid ? 16 : 0)));
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
+#endif
 }
+#if defined(BASALT_HIP)
+__device__ __forceinline__ void cp_commit() { (void) 0; }
+#else
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+#endif
+#if defined(BASALT_HIP)
+template <int N> __device__ __forceinline__ void cp_wait() { (void) 0; }
+#else
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+#endif
 
 constexpr int kMmaWideFrom = 8;   // windows of more columns take the tensor-core form
 constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits

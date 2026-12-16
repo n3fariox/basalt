@@ -61,39 +61,75 @@ __device__ __forceinline__ unsigned smem_addr(const void* p) {
     return (unsigned) __cvta_generic_to_shared(p);
 }
 __device__ __forceinline__ void ldsm_x4(uint32_t* r, unsigned a) {
+#if defined(BASALT_HIP)
+    do { uint32_t _r[4]; basalt_ldmatrix_b16_lds<4, false>(_r, static_cast<unsigned>((a))); (r[0]) = _r[0]; (r[1]) = _r[1]; (r[2]) = _r[2]; (r[3]) = _r[3]; } while (0);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
+#endif
 }
 __device__ __forceinline__ void ldsm_x2(uint32_t* r, unsigned a) {
+#if defined(BASALT_HIP)
+    do { uint32_t _r[2]; basalt_ldmatrix_b16_lds<2, false>(_r, static_cast<unsigned>((a))); (r[0]) = _r[0]; (r[1]) = _r[1]; } while (0);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4_t(uint32_t* r, unsigned a) {
+#if defined(BASALT_HIP)
+    do { uint32_t _r[4]; basalt_ldmatrix_b16_lds<4, true>(_r, static_cast<unsigned>((a))); (r[0]) = _r[0]; (r[1]) = _r[1]; (r[2]) = _r[2]; (r[3]) = _r[3]; } while (0);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
+#endif
 }
 template <int BYTES>
 __device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, bool valid) {
     const unsigned sa = smem_addr(smem);
     if constexpr (BYTES == 16) {
+#if defined(BASALT_HIP)
+        basalt_cp_async_zfill<16>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((sa)))), (gmem), static_cast<int>((valid ? 16 : 0)));
+#else
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#endif
     } else {
+#if defined(BASALT_HIP)
+        basalt_cp_async_zfill<8>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((sa)))), (gmem), static_cast<int>((valid ? 8 : 0)));
+#else
         asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 8 : 0));
+#endif
     }
 }
 __device__ __forceinline__ void cp_async_commit() {
+#if defined(BASALT_HIP)
+    (void) 0;
+#else
     asm volatile("cp.async.commit_group;\n" ::);
+#endif
 }
 __device__ __forceinline__ void cp_async_wait1() {
+#if defined(BASALT_HIP)
+    (void) 0;
+#else
     asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
 }
 __device__ __forceinline__ void cp_async_wait0() {
+#if defined(BASALT_HIP)
+    (void) 0;
+#else
     asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
 }
 __device__ __forceinline__ float ex2(float x) {
     float y;
+#if defined(BASALT_HIP)
+    (y) = __builtin_amdgcn_exp2f((x));
+#else
     asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+#endif
     return y;
 }
 
