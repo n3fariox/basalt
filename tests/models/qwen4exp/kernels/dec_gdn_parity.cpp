@@ -282,6 +282,20 @@ bool parity_ple_hist(cudaStream_t s) {
 
 int main(int argc, char** argv) {
     int dev = 0;
+#if defined(BASALT_HIP)
+    {   // the first gfx1201 card: an integrated GPU may be device 0; none skips (77)
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
+        dev = -1;
+        for (int i = 0; i < n && dev < 0; ++i) {
+            cudaDeviceProp q{};
+            if (cudaGetDeviceProperties(&q, i) == cudaSuccess && std::strncmp(q.gcnArchName, "gfx1201", 7) == 0) dev = i;
+        }
+        (void) cudaGetLastError();
+        if (dev < 0) { std::printf("dec_gdn_parity: no gfx1201 HIP device\n"); return 77; }
+        CK(cudaSetDevice(dev));
+    }
+#endif
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));
     if (p.major < 9) { std::printf("dec_gdn_parity: needs thread-block clusters (compute capability %d.%d)\n", p.major, p.minor); return 77; }
