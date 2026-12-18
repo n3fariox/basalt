@@ -35,6 +35,9 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
     if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
+    // without a drafter a server still speculates by prompt lookup: windows of up to the verifier's 8 rows, taken
+    // where the draft policy expects them to pay (a reply that copies its prompt: code, edits, quotes)
+    else if (!o.spec_given && o.serve && o.suffix_draft > 0) o.spec = basalt::kernels::kVerifySegMaxT - 2;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
         o.prefill_auto_max = 65536;
