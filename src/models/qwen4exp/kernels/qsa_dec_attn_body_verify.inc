@@ -473,6 +473,142 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
 }
 
 
+#if defined(BASALT_HIP)
+// ---- RDNA: verify_attn's spans with plain FMAs (INT8 pools).  HIP has no mma.sync / ldmatrix; their lane-shuffle
+// stand-ins left verify_attn ~600 VGPRs spilled.  One row a block (a row's bits are its own, whatever the window's
+// width), one span of VSPAN entries: the scores of the span's entries (a warp 16 entries, a lane eight dimensions, fp32
+// products of the fp32 query and the exact INT8 code x fp16 scale), the span's softmax in the log2 domain (a warp a
+// head), then V . P (a thread a dimension).  It writes verify_attn's partials, which verify_attn_merge combines.
+constexpr int RV_THREADS = 256, RV_WARPS = RV_THREADS / 32, RV_EPW = VSPAN / RV_WARPS;
+template <bool SEG>
+__global__ void __launch_bounds__(RV_THREADS) verify_attn_rdna(AttnArgs a) {
+    if constexpr (G <= RV_WARPS && HD == RV_THREADS && HD == 32 * 8 && KV_Q8_GROUP % 8 == 0) {
+        __shared__ float s_q[G][HD];
+        __shared__ float s_x[G][VSPAN];
+        __shared__ int s_row[VSPAN];
+        __shared__ float s_m[G], s_l[G];
+        pdl_launch_dependents();
+        pdl_wait();
+        const int span = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z;
+        const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+        int row = z;
+        QsaAttnPools pools = a.p;
+        if constexpr (SEG) {
+            const QsaSeg rw = a.tab.rows[z];
+            if (rw.slot < 0) return;
+            pools = a.tab.slots[rw.slot].pools();
+        }
+        const int32_t* st = a.steps + (size_t) row * kStepCount;
+        const int n_ids = __ldg(st + kStepWidth);
+        const bool prefix = n_ids == __ldg(st + kStepNKv);
+        const int e0 = span * VSPAN;
+        if (e0 >= n_ids) return;   // the merge reads only the spans a row's width reaches
+        const int32_t* ids = a.ids + (size_t) row * a.cap;
+        for (int j = t; j < VSPAN; j += RV_THREADS) {
+            const int e = e0 + j;
+            int r = -1;
+            if (e < n_ids) {
+                const int cell = prefix ? e : __ldg(ids + e);
+                const int page = pools.page_table[cell / a.page_size];
+                if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+            }
+            s_row[j] = r;
+        }
+        const float* q = a.q + ((size_t) row * (a.n_kv_heads * G) + (size_t) kvh * G) * HD;
+        for (int j = t; j < G * HD; j += RV_THREADS) s_q[j / HD][j % HD] = q[j];
+        __syncthreads();
+        constexpr float SL2 = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(head_dim)
+        {   // scores: warp w takes entries [w RV_EPW, (w + 1) RV_EPW), lane l dimensions [8 l, 8 l + 8)
+            const int d0 = lane * 8;
+            float qr[G][8];
+#pragma unroll
+            for (int h = 0; h < G; ++h)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) qr[h][i] = s_q[h][d0 + i];
+            for (int k = 0; k < RV_EPW; ++k) {
+                const int j = warp * RV_EPW + k;
+                const int r = s_row[j];
+                float dot[G];
+#pragma unroll
+                for (int h = 0; h < G; ++h) dot[h] = 0.0f;
+                if (r >= 0) {
+                    const uint2 packed = __ldg(reinterpret_cast<const uint2*>(pools.k_q + (size_t) r * HD + d0));
+                    const float sc = __half2float(__ushort_as_half(__ldg(pools.k_scale + (size_t) r * NSC + d0 / KV_Q8_GROUP)));
+                    float kv[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t w = i < 4 ? packed.x : packed.y;
+                        kv[i] = (float) (int8_t) (w >> (8 * (i & 3))) * sc;
+                    }
+#pragma unroll
+                    for (int h = 0; h < G; ++h)
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) dot[h] = fmaf(qr[h][i], kv[i], dot[h]);
+                }
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    float v = dot[h];
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                    dot[h] = v;
+                }
+                if (lane < G) {
+                    float mine = dot[0];
+#pragma unroll
+                    for (int h = 1; h < G; ++h) mine = lane == h ? dot[h] : mine;
+                    s_x[lane][j] = r >= 0 ? mine * SL2 : -INFINITY;
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < G) {   // the span's softmax for head `warp`
+            const int h = warp;
+            float m = -INFINITY;
+            for (int j = lane; j < VSPAN; j += 32) m = fmaxf(m, s_x[h][j]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            float l = 0.0f;
+            for (int j = lane; j < VSPAN; j += 32) {
+                const float p = m == -INFINITY ? 0.0f : v_ex2(s_x[h][j] - m);
+                s_x[h][j] = p;
+                l += p;
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+            if (lane == 0) {
+                s_m[h] = m;
+                s_l[h] = l;
+            }
+        }
+        __syncthreads();
+        const int d = t;   // V . P: thread t dimension t
+        float acc[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+        const int jn = min(VSPAN, n_ids - e0);
+        for (int j = 0; j < jn; ++j) {
+            const int r = s_row[j];
+            if (r < 0) continue;
+            const float sc = __half2float(__ushort_as_half(__ldg(pools.v_scale + (size_t) r * NSC + d / KV_Q8_GROUP)));
+            const float v = (float) __ldg(pools.v_q + (size_t) r * HD + d) * sc;
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] = fmaf(s_x[h][j], v, acc[h]);
+        }
+        float* part_acc = a.scratch + (size_t) row * (size_t) a.stride;
+        float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
+        float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
+        const int slot = kvh * a.n_chunks + span;
+        float* pa = part_acc + (size_t) slot * G * HD;
+#pragma unroll
+        for (int h = 0; h < G; ++h) pa[h * HD + d] = acc[h];
+        if (t < G) {
+            part_m[slot * G + t] = s_m[t];
+            part_l[slot * G + t] = s_l[t];
+        }
+    }
+}
+#endif
+
 bool a16(const void* p) { return ((uintptr_t) p & 15) == 0; }
 int kv_mode_of(const QsaAttnPools& p) {
     if (p.k_q4 != nullptr || p.v_q4 != nullptr)   // NVFP4 packed blocks, staged into the int8 rows
@@ -526,6 +662,11 @@ static_assert(sizeof(VSmemOf<VSTG_ONE, false>) <= 64 * 1024 && sizeof(VSmemOf<VS
 template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
+#if defined(BASALT_HIP)
+    if constexpr (!FP4 && G <= RV_WARPS) {   // every width on the FMA kernel: one row's bits whatever the width
+        launch_pdl(verify_attn_rdna<SEG>, grid, dim3(RV_THREADS), 0, st, a);
+    } else
+#endif
     if (n_rows == 1) {
         constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG, FP4>;
         constexpr size_t bytes = sizeof(VSmemOf<VSTG_ONE, FP4>);
