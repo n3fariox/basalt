@@ -248,6 +248,10 @@ struct Prefill::Run::Chunk::Experts::Group {
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush
+    // ring slots of entries the routing skipped while an MMQ group was open: given back under that group's event
+    // (one cross-queue wait for the copy engine, and the group is not cut short)
+    int rel_pend[RING_MAX];
+    int n_rel_pend = 0;
     // the FP4 (and MXFP8) path's open group: its experts' blobs (read in place until the down product is done)
     const uint8_t* fp4_blob[MMQ_GROUP];
     size_t fp4_j0 = 0;

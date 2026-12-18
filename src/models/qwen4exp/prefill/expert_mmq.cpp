@@ -8,6 +8,8 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
+#include "pf_prof.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -58,7 +60,7 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
     if (gg.n <= gg.first) return;
     const auto& f = lay.fmt[(size_t) l];
     if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
-        cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+        cudaStreamWaitEvent(m.cs, m.copied[m.copied_of[gg_slots[gg_nslots - 1]]], 0);
     }
     float* sc = f.tail ? grp_scales(m.grp_d) : nullptr;
     if (!mmq::gather_native_group(gg, f.up_off, mmq_gb, f.down_off, mmq_db, m.grp_gu, mmq_gub,
@@ -74,6 +76,8 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
         const int rel = gg_slots[gg_nslots - 1];
         cudaEventRecord(m.used[rel], m.cs);
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+        for (int i = 0; i < n_rel_pend; ++i) m.used_of[rel_pend[i]] = rel;
+        n_rel_pend = 0;
     }
     gg_nslots = 0;
     gg.first = gg.n;
@@ -108,6 +112,8 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     }
     if (slot >= 0 && !group_gather && !in_place) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
+    static const bool sub = basalt::core::exp_flag("pf_prof", 0) >= 2;   // the walk's parts
+    if (sub) pf_mark("mmq gather (+waits)", m.cs);
     // the group's products: gate/up, swiglu, the group's H to q8_1, down
     const size_t j0 = j - q, g = j0 / MMQ_GROUP, n = order.size();
     const int ngx = (int) (q + 1);
@@ -131,11 +137,13 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         if (in_place) gu.w_ptrs = ptrs + mmq::kGatherGroupMax;
     }
     m.mmq_ctx->run(gu, m.cs);
+    if (sub) pf_mark("mmq gate/up", m.cs);
     const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
                 scaled ? grp_scales(m.grp_d) : nullptr,
                 m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx);
     mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+    if (sub) pf_mark("mmq swiglu+q8", m.cs);
     mmq::Product dn;
     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
@@ -143,6 +151,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.ld_dst = N;
     if (in_place) dn.w_ptrs = ptrs + 2 * mmq::kGatherGroupMax;
     m.mmq_ctx->run(dn, m.cs);
+    if (sub) pf_mark("mmq down", m.cs);
     if (in_place && gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel = gg_slots[gg_nslots - 1];
         cudaEventRecord(m.used[rel], m.cs);

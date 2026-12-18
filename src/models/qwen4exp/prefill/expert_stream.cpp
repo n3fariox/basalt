@@ -88,6 +88,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
         m.stager->issued_one(job_of[j], m.copy);
     }
     cudaEventRecord(m.copied[sl], m.copy);
+    m.copied_of[sl] = sl;
     m.stage_live[sl] = true;
     stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);
@@ -117,7 +118,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                                     : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 if (!compute(j, bd, -1)) return false;
             } else {
-                if (!nowait) cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                if (!nowait) cudaStreamWaitEvent(m.cs, m.copied[m.copied_of[stage_of[j]]], 0);
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }
@@ -126,7 +127,23 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         // pick only gives its slot back
         size_t k = seq_start[(size_t) l];
         const size_t kend = seq_start[(size_t) l + 1];
+        static const bool lean = basalt::core::exp_flag("stream_lean", 1) != 0;   // 0: one release event per entry
+        const bool defer = lean && group_gather && !mx8_l && !fp4_l;   // MMQ groups: skipped entries ride the group's event
         auto release_to = [&](int32_t e_stop) {
+            if (defer) {
+                const size_t k0 = k;
+                while (k < kend && seq[k].e < e_stop) {
+                    if (gg_nslots > 0) rel_pend[n_rel_pend++] = (int) (k % (size_t) m.ring);   // the ring bounds them
+                    consumed = ++k;
+                }
+                if (k > k0 && gg_nslots == 0) {   // no open group: one event for the run
+                    const int last = (int) ((k - 1) % (size_t) m.ring);
+                    cudaEventRecord(m.used[last], m.cs);
+                    for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = last;
+                    give_back(consumed);
+                }
+                return;
+            }
             while (k < kend && seq[k].e < e_stop) {
                 if (gg_nslots > 0) flush();   // the open group's slots get their event first
                 const int sl = (int) (k % (size_t) m.ring);
@@ -143,7 +160,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 const int sl = (int) (k % (size_t) m.ring);
                 wait_issued(k);
                 if (!group_gather && !nowait) {
-                    cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
+                    cudaStreamWaitEvent(m.cs, m.copied[m.copied_of[sl]], 0);
                 }
                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                 consumed = ++k;

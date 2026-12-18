@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -18,9 +19,18 @@ using namespace detail;
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     pf_begin(impl_->cs);
+    const PrefillStats st0 = stats_;
     Run run(*this, tokens, n, pos0, err);
     const bool ok = run.execute();
     if (ok) pf_report((long long) n);
+    static const bool said = basalt::core::exp_flag("pf_prof", 0) != 0;
+    if (ok && said)
+        basalt::log::info("basalt prefill", "%lld tokens in %lld chunks: experts streamed %lld (DMA %lld, host %.1f ms), "
+                          "resident %lld, CPU %lld (share %.2f)", (long long) n, (long long) (stats_.chunks - st0.chunks),
+                          (long long) (stats_.experts_streamed - st0.experts_streamed),
+                          (long long) (stats_.experts_dma - st0.experts_dma), stats_.ms_experts_host - st0.ms_experts_host,
+                          (long long) (stats_.experts_resident - st0.experts_resident),
+                          (long long) (stats_.experts_cpu - st0.experts_cpu), stats_.cpu_share);
     return ok;
 }
 

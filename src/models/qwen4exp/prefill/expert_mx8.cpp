@@ -100,7 +100,7 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
         t.n = e - e0;
         if (k > k0) {   // one copy stream, in order: the batch's last blob covers the others
             wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            cudaStreamWaitEvent(m.cs, m.copied[m.copied_of[(k - 1) % (size_t) m.ring]], 0);
         }
         core::progress_beat();
         mx8_products(p, t, off_dev + e0, T * K, m.src_dev, T, T * K, f.down_off, m.Dm, m.cs);
@@ -117,7 +117,7 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
 
 void Prefill::Run::Chunk::Experts::Group::mx8_flush() {
     if (fp4_n == 0) return;
-    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[m.copied_of[gg_slots[gg_nslots - 1]]], 0);
     const Mx8Ptrs p = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
     mxfp8::BlobTable t;
     t.n = fp4_n;

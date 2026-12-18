@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -104,8 +105,37 @@ bool Prefill::Run::Chunk::start_stream() {
         issuer = std::thread([this] {
             const core::OnDevice od(m.device);
             PinnedCopyDecision pinned_copy;
+            // The copies go out in groups with one event each: an event record on the copy queue costs ~95 us of
+            // link time on HIP under Windows (2 MB copies: 11 GB/s with one per copy, 26 GB/s with one per 32), and
+            // a stream's copies land in order, so the group's event covers each of its slots (copied_of).  The
+            // group closes at kCopyGroup copies and before anything that can wait on the consumer or the stager,
+            // so an entry the consumer waits for is always published.
+            static const int kCopyGroup = std::max(1, (int) basalt::core::exp_flag("copy_group", 16));
+            size_t g0 = 0;   // the open group's first entry
+            int last_used = -1;   // the release event the copy stream last waited for
+            int64_t n_waits = 0, n_groups = 0, n_skip = 0;
+            const auto close_group = [&](size_t end) {
+                if (end <= g0) return;
+                const int tail = (int) ((end - 1) % (size_t) m.ring);
+                cudaEventRecord(m.copied[tail], m.copy);
+                ++n_groups;
+                for (size_t i = g0; i < end; ++i) m.copied_of[i % (size_t) m.ring] = tail;
+                (void) cudaStreamQuery(m.copy);   // the queued copies and their event reach the engine
+                g0 = end;
+                a_issued.store(end, std::memory_order_release);
+            };
+            // --exp pf_prof=2: the copy engine's span (timed events at the ends), the bytes and the issuer's waits
+            static const bool prof = basalt::core::exp_flag("pf_prof", 0) >= 2;
+            cudaEvent_t pe0 = nullptr, pe1 = nullptr;
+            double blocked_ms = 0, bytes_all = 0;
+            const auto t_issue0 = Clock::now();
+            if (prof && cudaEventCreate(&pe0) == cudaSuccess && cudaEventCreate(&pe1) == cudaSuccess)
+                cudaEventRecord(pe0, m.copy);
             for (size_t idx = 0; idx < seq.size(); ++idx) {
                 if (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                    close_group(idx);
+                    const auto tb = Clock::now();
+                    struct Acc { double& ms; Clock::time_point t; ~Acc() { ms += ms_since(t); } } acc{blocked_ms, tb};
                     (void) cudaStreamQuery(m.copy);
                     while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                         if (a_stop.load(std::memory_order_acquire)) return;
@@ -123,7 +153,15 @@ bool Prefill::Run::Chunk::start_stream() {
                         return route_snapshot.counts + (size_t) layer * g.n_expert;
                     });
                 const size_t bytes = (size_t) lay0.blob_size(en.l, en.e);
-                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                // the slot's release: a consumed group gives its slots back under one event (used_of), and a
+                // cross-queue wait costs the copy engine about what a record does - one wait per event, not per slot
+                // (consecutive slots that share used_of were released by the same record)
+                static const bool lean = basalt::core::exp_flag("stream_lean", 1) != 0;
+                if (m.stage_live[sl] && (m.used_of[sl] != last_used || !lean)) {
+                    cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                    last_used = m.used_of[sl];
+                    ++n_waits;
+                }
                 if (!skip) {
                     if (en.pdev != nullptr) {
                         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
@@ -133,20 +171,34 @@ bool Prefill::Run::Chunk::start_stream() {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                         ++iss_dma;
                     } else {
+                        close_group(idx);   // the stager may wait
                         const uint8_t* hb = m.stager->wait(en.job);
                         cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }
                 }
-                // Preserve the ring dependency even when routing proves the copy is unnecessary.
-                cudaEventRecord(m.copied[sl], m.copy);
-                // Flush the copy stream periodically so queued copies and their events reach the compute stream.
-                if ((idx & 15) == 15 || idx + 1 == seq.size() || en.job >= 0) (void) cudaStreamQuery(m.copy);
+                // (a skipped copy keeps its place in the group: the ring dependency stays)
                 m.stage_live[sl] = true;
                 iss_ms += ms_since(th);
                 if (!skip) ++iss_streamed;
-                a_issued.store(idx + 1, std::memory_order_release);
+                if (!skip) bytes_all += (double) bytes;
+                else ++n_skip;
+                if (idx + 1 - g0 >= (size_t) kCopyGroup || idx + 1 == seq.size() || en.job >= 0) close_group(idx + 1);
             }
+            close_group(seq.size());
+            if (pe1 != nullptr) {
+                cudaEventRecord(pe1, m.copy);
+                cudaEventSynchronize(pe1);
+                float span = 0;
+                cudaEventElapsedTime(&span, pe0, pe1);
+                basalt::log::info("basalt prefill", "expert copies: %.2f GB in %.1f ms on the copy stream (%.1f GB/s); "
+                                  "issuer %.1f ms, %.1f of them waiting for ring slots (%d slots); %zu entries, %lld skipped, %lld waits, "
+                                  "%lld events", bytes_all / 1e9, span,
+                                  span > 0 ? bytes_all / span / 1e6 : 0.0, ms_since(t_issue0), blocked_ms, m.ring, seq.size(),
+                                  (long long) n_skip, (long long) n_waits, (long long) n_groups);
+            }
+            if (pe0) cudaEventDestroy(pe0);
+            if (pe1) cudaEventDestroy(pe1);
         });
     }
     return true;

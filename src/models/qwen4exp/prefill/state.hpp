@@ -131,6 +131,10 @@ struct Prefill::Impl {
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
     // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
     int used_of[RING_MAX] = {};
+    // the event that covers slot i's copy: copied[copied_of[i]] (the streamed walk's issuer records one per group of
+    // copies - an event record on the copy queue costs ~95 us of link time on HIP under Windows - and a stream's
+    // copies land in order)
+    int copied_of[RING_MAX] = {};
     // A chunk below stream_all_min(): the next layer's routing guessed from this layer's FFN rows (the next layer's router
     // on them; on the device and in mapped host memory), the rows it gives each expert, and per layer parity the
     // layer whose experts were copied ahead and each one's ring slot (-1: not copied ahead).
