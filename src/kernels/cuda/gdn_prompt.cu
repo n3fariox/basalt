@@ -8,6 +8,7 @@
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/prefill/i8_rows.cuh"
+#include "basalt/kernels/gfx12_arch.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -17,7 +18,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -728,22 +728,6 @@ bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps) {
     return state == S && k_heads == HK && (v_heads == 48 || v_heads == 32) && conv_taps == 4;
 }
 
-#if defined(BASALT_HIP)
-// RDNA4 runs the chunk recurrence on its own WMMA kernel (gdn_chunk_gfx12.cuh); BASALT_GDN_PORT=1 keeps the CUDA port
-bool gfx12_device(int dev) {
-    static std::atomic<int> known[64];   // 0 unknown, 1 no, 2 yes
-    int v = known[dev].load(std::memory_order_relaxed);
-    if (!v) {
-        hipDeviceProp_t p{};
-        const char* port = std::getenv("BASALT_GDN_PORT");
-        const bool yes = hipGetDeviceProperties(&p, dev) == hipSuccess && std::strncmp(p.gcnArchName, "gfx12", 5) == 0 &&
-                         !(port && port[0] == '1');
-        v = yes ? 2 : 1;
-        known[dev].store(v, std::memory_order_relaxed);
-    }
-    return v == 2;
-}
-#endif
 
 template <int HV> void gates_impl(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
     if (T > 0) gdn_gates_kernel<HV><<<(unsigned) ((T * HV + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
@@ -783,7 +767,7 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
             sms[dev].store(n, std::memory_order_relaxed);
         }
 #if defined(BASALT_HIP)
-        if (gfx12_device(dev)) {
+        if (gfx12_device(dev)) {   // RDNA4: gdn_chunk_gfx12.cuh
             gfx12::launch<In, HV, 4>(state, history, qkv, conv_w, qk, ctl, y, (int) T, s);
         } else
 #endif

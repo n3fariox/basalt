@@ -415,5 +415,104 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     }
 }
 
+#if defined(BASALT_HIP)
+// The same scores on RDNA4 (gfx12) WMMA: D = Q K^T with rows (query, indexer head) and a column a block, so a lane's
+// eight accumulator rows are two queries' four heads (relu and the head sum stay in the lane) and its column one block.
+// The grid, the staging and the BF16 rounding are block_scores_bf16_kernel's.
+__global__ void __launch_bounds__(256, 2) block_scores_gfx12_kernel(const float* __restrict__ pooled, int64_t ps,
+                                                                   const float* __restrict__ q_idx,
+                                                                   const int32_t* __restrict__ steps, int64_t nq,
+                                                                   int64_t max_blocks, int64_t reach,
+                                                                   float* __restrict__ out) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    typedef short s8v __attribute__((ext_vector_type(8)));
+    typedef float f8v __attribute__((ext_vector_type(8)));
+    extern __shared__ __align__(16) float bsm[];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, n = lane & 15, half = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
+    __shared__ int s_hi;
+    if (t == 0) s_hi = 0;
+    __syncthreads();
+    if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
+    __syncthreads();
+    const int64_t hi = s_hi < reach ? s_hi : reach;
+    const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
+    if (first >= hi) return;
+    // A: row warp * 16 + n (query q0 + row / 4, head row % 4), dims k * 16 + half * 8 .. + 7
+    s8v qa[IDX_DIM / 16];
+    {
+        const int r = warp * 16 + n;
+        const int64_t qr = q0 + r / 4;
+        const float* qp = q_idx + (qr < nq ? qr : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM + half * 8;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k) {
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f), b = a;
+            if (qr < nq) {
+                a = *reinterpret_cast<const float4*>(qp + k * 16);
+                b = *reinterpret_cast<const float4*>(qp + k * 16 + 4);
+            }
+            const uint32_t w[4] = {bf2(a.x, a.y), bf2(a.z, a.w), bf2(b.x, b.y), bf2(b.z, b.w)};
+            qa[k] = __builtin_bit_cast(s8v, *reinterpret_cast<const uint4*>(w));
+        }
+    }
+    // the lane's output rows warp * 16 + half * 8 + i: queries q0 + warp * 4 + half * 2 + i / 4
+    int64_t qo[2];
+    int nb[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        qo[j] = q0 + warp * 4 + half * 2 + j;
+        nb[j] = qo[j] < nq ? steps[qo[j] * kStepCount + kStepNBid] : 0;
+    }
+    uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
+    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;
+    float4 pf[PF];
+    auto load = [&](int64_t b0) {
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
+                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store = [&](int buf) {
+        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+        }
+    };
+    load(first);
+    store(0);
+    __syncthreads();
+    int buf = 0;
+    for (int64_t b0 = first; b0 < hi; b0 += stride) {
+        const bool more = b0 + stride < hi;
+        if (more) load(b0 + stride);
+        const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
+#pragma unroll
+        for (int nt = 0; nt < BF_NB / 16; ++nt) {
+            f8v acc = {};
+#pragma unroll
+            for (int k = 0; k < IDX_DIM / 16; ++k) {
+                const s8v b = *reinterpret_cast<const s8v*>(keys + (nt * 16 + n) * BF_KS + k * 16 + half * 8);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[k], b, acc);
+            }
+            const int64_t b = b0 + nt * 16 + n;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float v = fmaxf(acc[4 * j], 0.f) + fmaxf(acc[4 * j + 1], 0.f) + fmaxf(acc[4 * j + 2], 0.f) +
+                                fmaxf(acc[4 * j + 3], 0.f);
+                if (qo[j] < nq && b < nb[j] && b < max_blocks) out[qo[j] * max_blocks + b] = v;
+            }
+        }
+        if (more) store(1 - buf);
+        __syncthreads();
+        buf = 1 - buf;
+    }
+#endif
+}
+#endif
+
 }  // namespace
 }  // namespace basalt::kernels

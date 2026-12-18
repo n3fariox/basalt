@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "pf_prof.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -151,6 +152,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // writes and nothing reads before; the key norms are this layer's and chunk's (the appends above are complete).
     // --exp qsa_select_3x=1 scores every call in 3xTF32; --exp qsa_two_pass_check=1 compares each two-pass call with
     // the 3xTF32 scores and ids of the same queries (the counts are logged at the prompt's end).
+    pf_mark("qsa proj+append", m.cs);
     namespace tp = basalt::kernels::two_pass;
     static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
     static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
@@ -254,6 +256,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
+    pf_mark("qsa select", m.cs);
     basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
@@ -297,10 +300,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
+    pf_mark("qsa attn", m.cs);
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
+    pf_mark("qsa out", m.cs);
     ++qsa_index;
     return true;
 }

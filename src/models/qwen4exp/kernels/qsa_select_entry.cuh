@@ -180,8 +180,21 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
+#if defined(BASALT_HIP)
+    // RDNA4: the WMMA scorer (the port's emulated m16n8k16 ran a 12k-token prompt's scores in about a second).  Off
+    // unless BASALT_GFX12_SCORER=1: under HIP on Windows the union attention after it then ran ~4x slower (it spills,
+    // and only the port scorer's 5 KiB a lane of scratch, launched first, gave it full occupancy).
+    static const bool wmma_scorer = [] { const char* e = std::getenv("BASALT_GFX12_SCORER"); return e && e[0] == '1'; }();
+    if (wmma_scorer && gfx12_device(dev))
+        block_scores_gfx12_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
+            pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+    else
+        block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
+            pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+#else
     block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
         pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+#endif
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
