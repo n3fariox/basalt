@@ -192,8 +192,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(l, 7);
-        dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
-        dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        dense_proj_pair(32, wk->native_type, wk->native_data, v_.kcur_, (int) (NKV * HD), 32, wv->native_type,
+                        wv->native_data, v_.vcur_, (int) (NKV * HD), v_.xq_, (int) N, n, cs);
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);

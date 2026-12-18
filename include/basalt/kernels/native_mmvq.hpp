@@ -64,6 +64,10 @@ struct Q80Segments {
     float* y[3] = {};
 };
 void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int n_in, int ncols, void* stream);
+// Two Q8_0 matrices (n_out0 and n_out1 rows of n_in) on one activation in one launch, each output the bits of its own
+// native_mmvq call; false (nothing launched) where that call would not take the one-row layout (ncols above 3, ...).
+bool native_q8_0_mmvq_pair(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1,
+                           const void* x_q8_1, int n_in, int ncols, void* stream);
 
 // Q8_0 block-diagonal rows: n_heads matrices of n_out rows one after another in `weights` (head h's at h * n_out rows of
 // n_in values), each multiplied by its own activation row (head h's at x_q8_1 + h * n_in / 32 blocks) and written to

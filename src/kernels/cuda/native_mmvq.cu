@@ -596,6 +596,33 @@ void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Se
     launch_check();
 }
 
+bool native_q8_0_mmvq_pair(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1,
+                           const void* x_q8_1, int n_in, int ncols, void* stream) {
+    // where each matrix's own native_mmvq call takes the one-row layout (small_mmvq at one column, launch_multi_n's
+    // Q8_0 path at two or three): the same body, so the same bits
+    constexpr int BPI = 2 * WARPS * WARP / 8;
+    if (ncols < 1 || ncols > 3 || n_in % 32 != 0 || n_in / 32 < BPI || (ncols > 1 && !g_multi_exact) || n_out0 <= 0 ||
+        n_out1 <= 0)
+        return false;
+    validate_pointer(w0);
+    validate_pointer(w1);
+    validate_pointer(y0);
+    validate_pointer(y1);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    PairArgs a{{static_cast<const Q80Block*>(w0), static_cast<const Q80Block*>(w1)}, {y0, y1}, {n_out0, n_out1}};
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 grid{unsigned(n_out0 + n_out1)}, threads(WARP, WARPS);
+    switch (ncols) {
+    case 1: launch_pdl(native_small_q80_pair_kernel<1>, grid, threads, 0, s, a, x, n_in); break;
+    case 2: launch_pdl(native_small_q80_pair_kernel<2>, grid, threads, 0, s, a, x, n_in); break;
+    default: launch_pdl(native_small_q80_pair_kernel<3>, grid, threads, 0, s, a, x, n_in); break;
+    }
+    launch_check();
+    return true;
+}
+
 void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream) {
     validate_shape(n_in, 1, 32);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");

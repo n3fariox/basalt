@@ -33,6 +33,21 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
     }
 }
 
+// two projections of the window on one input: one launch where both would take native_mmvq's Q8_0 one-row layout
+// (the same bits as their own calls), else dense_proj each
+void dense_proj_pair(int bit0, int type0, const void* w0, float* y0, int n_out0, int bit1, int type1, const void* w1,
+                     float* y1, int n_out1, const void* xq, int n_in, int n, void* s) {
+    const int mask = kernels::dense_tc_mask() | (n_in == 2048 ? 2 | 32 : 0);
+    const auto tc = [&](int bit, int type, const void* w, int n_out) {
+        return (mask & bit) && kernels::dense_tc_supported(type, n_in, n_out, w) && kernels::dense_tc_type_on(type);
+    };
+    if (type0 == 8 && type1 == 8 && !tc(bit0, type0, w0, n_out0) && !tc(bit1, type1, w1, n_out1) &&
+        kernels::native_q8_0_mmvq_pair(w0, y0, n_out0, w1, y1, n_out1, xq, n_in, n, s))
+        return;
+    dense_proj(bit0, type0, w0, xq, y0, n_in, n_out0, n, s);
+    dense_proj(bit1, type1, w1, xq, y1, n_in, n_out1, n, s);
+}
+
 // Memory bandwidth of a card from its attributes, bytes per second.
 double card_bandwidth(int dev) {
     int khz = 0, bits = 0;

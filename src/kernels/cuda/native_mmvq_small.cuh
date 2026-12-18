@@ -323,6 +323,22 @@ __global__ void native_small_q80_seg_kernel(const Q80Block* __restrict__ w, SegA
     small_q80_body<false, false, NCOLS>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);
 }
 
+// Two Q8_0 matrices of n_in columns on one activation in one launch: blocks [0, n_out[0]) are matrix 0's rows as its own
+// native_small_q80_kernel<false, false, NCOLS> launch would run them, the rest matrix 1's, so every output is that
+// call's bits.
+struct PairArgs {
+    const Q80Block* w[2];
+    float* y[2];
+    int n_out[2];
+};
+template<int NCOLS>
+__launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)
+__global__ void native_small_q80_pair_kernel(PairArgs a, const Q81Block* __restrict__ x, int n_in) {
+    const int b = int(blockIdx.x);
+    if (b < a.n_out[0]) small_q80_body<false, false, NCOLS>(a.w[0], x, a.y[0], n_in, a.n_out[0], b);
+    else small_q80_body<false, false, NCOLS>(a.w[1], x, a.y[1], n_in, a.n_out[1], b - a.n_out[0]);
+}
+
 // n_heads block-diagonal products in one launch: head h multiplies its own n_out rows by its own activation row.
 // Each head's blocks run as its own native_small_q80_kernel launch would (SmallK included), so every output is that
 // call's bits.

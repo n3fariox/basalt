@@ -157,7 +157,12 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         goto gdn_done;
     }
     if (gdnf_fork && gdnf == 3) gdnf_z_side();
-    dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+    const bool z_paired = gdnf && !gdnf_fork;   // z beside qkv in one launch where both are Q8_0 one-row gemvs
+    if (z_paired)
+        dense_proj_pair(1, wqkv->native_type, wqkv->native_data, qkv, (int) C, 2, wg->native_type, wg->native_data,
+                        v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
+    else
+        dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
     stamp(l, 2);
     if (gdnf) {
         DecRecArgs ra;
@@ -178,7 +183,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             stamp(l, 6);
             out_proj();
         } else {
-            dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+            if (!z_paired) dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
             for (int i = 3; i <= 5; ++i) stamp(l, i);
             dec_gdn_rec(ra, n, cs);
             stamp(l, 6);

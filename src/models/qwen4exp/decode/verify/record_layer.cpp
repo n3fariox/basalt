@@ -116,6 +116,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         pending = false;
     }
+    uint8_t* read1_xq = nullptr;   // the second read's q8_1 rows: the shared expert's input
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
         for (int t = 0; t < T; ++t) {
@@ -128,7 +129,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
             a.part = v_.hc8_part_ + (size_t) t * kHc8PartFloats;
             // the first read writes the middle's q8_1 rows too (the HIP 8-bit read in its own kernel, else a quantize)
-            a.xq = half == 0 ? (void*) ((uint8_t*) v_.xq_ + (size_t) t * native_q8_1_bytes((int) N, 1)) : nullptr;
+            uint8_t* xq_base = half == 0 ? (uint8_t*) v_.xq_ : read1_xq;
+            a.xq = xq_base != nullptr ? (void*) (xq_base + (size_t) t * native_q8_1_bytes((int) N, 1)) : nullptr;
         }
         fused_gr_read_multi(fa.data(), n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
@@ -343,6 +345,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             hc_fused_read(h, cs);
         } else {
+            if (!g.dense() && !sh_read) read1_xq = (uint8_t*) (sh_fork ? v_.sh_xq_ : v_.xq_);
             gr_read_group(1, true, v_.inj_, v_.inj2_);
         }
     }
@@ -491,7 +494,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             else
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
-                                    sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
+                                    sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr, read1_xq != nullptr);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;

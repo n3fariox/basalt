@@ -72,6 +72,8 @@ void note_fallback(const char* what, int a, int b);
 // and its commit is the conv history alone; Flash-Next's width keeps its own batch path
 inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048; }
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
+void dense_proj_pair(int bit0, int type0, const void* w0, float* y0, int n_out0, int bit1, int type1, const void* w1,
+                     float* y1, int n_out1, const void* xq, int n_in, int n, void* s);
 double card_bandwidth(int dev);
 
 }  // namespace basalt::core::verify_detail
