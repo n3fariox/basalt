@@ -161,45 +161,31 @@ __global__ void __launch_bounds__(NW * 32) gdn_chunk_gfx12_kernel(float* __restr
             const float v = chunk * CK + row < T ? conv_silu<In>(x[0], x[NW * 16], x[2 * NW * 16], x[3 * NW * 16], w) : 0.0f;
             r[i] = v - b.prefix[row] * pred[i];
         }
-        // Delta = solve R, out = diag(prefix) Q S + mqk Delta: the column's other 8 rows from lane l ^ 16
-        float rf[CK], d[8], df[CK];
+        // Delta = solve R, out = diag(prefix) Q S + mqk Delta: the column's other 8 rows from lane l ^ 16 (kept apart
+        // from the lane's own: an array indexed by the lane's half would live in scratch)
+        float ro[8], d[8], dn[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float o = __shfl_xor(r[i], 16, 32);
-            rf[half * 8 + i] = r[i];
-            rf[(half ^ 1) * 8 + i] = o;
-        }
+        for (int i = 0; i < 8; ++i) ro[i] = __shfl_xor(r[i], 16, 32);
+        const int own = half * 8, oth = (half ^ 1) * 8;
+        const auto row_x = [&](const float* m, const float (&mine)[8], const float (&other)[8], float acc) {
+            const float4 a0 = *reinterpret_cast<const float4*>(m + own), a1 = *reinterpret_cast<const float4*>(m + own + 4);
+            const float4 b0 = *reinterpret_cast<const float4*>(m + oth), b1 = *reinterpret_cast<const float4*>(m + oth + 4);
+            acc = fmaf(a0.x, mine[0], acc); acc = fmaf(a0.y, mine[1], acc); acc = fmaf(a0.z, mine[2], acc); acc = fmaf(a0.w, mine[3], acc);
+            acc = fmaf(a1.x, mine[4], acc); acc = fmaf(a1.y, mine[5], acc); acc = fmaf(a1.z, mine[6], acc); acc = fmaf(a1.w, mine[7], acc);
+            acc = fmaf(b0.x, other[0], acc); acc = fmaf(b0.y, other[1], acc); acc = fmaf(b0.z, other[2], acc); acc = fmaf(b0.w, other[3], acc);
+            acc = fmaf(b1.x, other[4], acc); acc = fmaf(b1.y, other[5], acc); acc = fmaf(b1.z, other[6], acc); acc = fmaf(b1.w, other[7], acc);
+            return acc;
+        };
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float4* a = reinterpret_cast<const float4*>(b.solve + (half * 8 + i) * CK);
-            float s = 0.0f;
+        for (int i = 0; i < 8; ++i) d[i] = row_x(b.solve + (half * 8 + i) * CK, r, ro, 0.0f);
 #pragma unroll
-            for (int k4 = 0; k4 < 4; ++k4) {
-                const float4 av = a[k4];
-                s = fmaf(av.x, rf[k4 * 4], s); s = fmaf(av.y, rf[k4 * 4 + 1], s);
-                s = fmaf(av.z, rf[k4 * 4 + 2], s); s = fmaf(av.w, rf[k4 * 4 + 3], s);
-            }
-            d[i] = s;
-        }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float o = __shfl_xor(d[i], 16, 32);
-            df[half * 8 + i] = d[i];
-            df[(half ^ 1) * 8 + i] = o;
-        }
+        for (int i = 0; i < 8; ++i) dn[i] = __shfl_xor(d[i], 16, 32);
         const int t0 = chunk * CK + half * 8;
         __nv_bfloat16* yo = y + ((int64_t) t0 * HV + head) * S + vstart + col;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int row = half * 8 + i;
-            const float4* a = reinterpret_cast<const float4*>(b.mqk + row * CK);
-            float s = b.prefix[row] * hq[i];
-#pragma unroll
-            for (int k4 = 0; k4 < 4; ++k4) {
-                const float4 av = a[k4];
-                s = fmaf(av.x, df[k4 * 4], s); s = fmaf(av.y, df[k4 * 4 + 1], s);
-                s = fmaf(av.z, df[k4 * 4 + 2], s); s = fmaf(av.w, df[k4 * 4 + 3], s);
-            }
+            const float s = row_x(b.mqk + row * CK, d, dn, b.prefix[row] * hq[i]);
             if (t0 + i < T) yo[(int64_t) i * HV * S] = __float2bfloat16_rn(s * scale);
         }
         // S = decay S + K^T diag(suffix) Delta

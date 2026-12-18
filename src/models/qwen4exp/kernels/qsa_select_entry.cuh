@@ -181,11 +181,10 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
 #if defined(BASALT_HIP)
-    // RDNA4: the WMMA scorer (the port's emulated m16n8k16 ran a 12k-token prompt's scores in about a second).  Off
-    // unless BASALT_GFX12_SCORER=1: under HIP on Windows the union attention after it then ran ~4x slower (it spills,
-    // and only the port scorer's 5 KiB a lane of scratch, launched first, gave it full occupancy).
-    static const bool wmma_scorer = [] { const char* e = std::getenv("BASALT_GFX12_SCORER"); return e && e[0] == '1'; }();
-    if (wmma_scorer && gfx12_device(dev))
+    // RDNA4: the WMMA scorer (the port's emulated m16n8k16 ran a 12k-token prompt's scores in about a second).  The
+    // port's union attention ran ~4x slower after it under HIP on Windows (it spills, and the port scorer's 5 KiB a lane
+    // of scratch had given it full occupancy); the gfx12 union kernel does not spill.
+    if (gfx12_device(dev))
         block_scores_gfx12_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
             pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
     else

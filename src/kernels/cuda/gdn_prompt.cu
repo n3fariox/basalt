@@ -767,8 +767,8 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
             sms[dev].store(n, std::memory_order_relaxed);
         }
 #if defined(BASALT_HIP)
-        if (gfx12_device(dev)) {   // RDNA4: gdn_chunk_gfx12.cuh
-            gfx12::launch<In, HV, 4>(state, history, qkv, conv_w, qk, ctl, y, (int) T, s);
+        if (gfx12_device(dev)) {   // RDNA4: gdn_chunk_gfx12.cuh; eight waves a block keep it out of scratch
+            gfx12::launch<In, HV, 8>(state, history, qkv, conv_w, qk, ctl, y, (int) T, s);
         } else
 #endif
         switch (pick_stripe(HV, n)) {

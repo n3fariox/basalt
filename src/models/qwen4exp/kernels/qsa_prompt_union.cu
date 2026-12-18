@@ -15,6 +15,7 @@
 #include "basalt/prefill/i8_rows.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"
 #include "fwht256.cuh"
+#include "basalt/kernels/gfx12_arch.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -23,6 +24,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
+#include <algorithm>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -144,6 +147,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
 #include "qsa_prompt_union_tile.cuh"
 #include "qsa_prompt_union_split_d.cuh"
 #include "qsa_prompt_union_nvfp4.cuh"
+#include "qsa_prompt_union_gfx12.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -275,6 +279,53 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         }();
         union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
         // the tiles within the cap walk their union; the wider ones take split-D, per query
+#if defined(BASALT_HIP)
+        // RDNA4, int8 KV: the WMMA kernel (qsa_prompt_union_gfx12.cuh); BASALT_UNION_CHECK=1 runs the port first into a
+        // buffer of its own and logs the largest difference of each call
+        if (q8 && gfx12_device()) {
+            static const bool check = std::getenv("BASALT_UNION_CHECK") != nullptr;
+            const dim3 grid((unsigned) groups, (unsigned) s.n_head_kv);
+            uint16_t* ref = nullptr;
+            const size_t n_out = (size_t) n_q * s.n_head * 256;
+            if (check && gate && out16) {
+                static uint16_t* buf = nullptr;
+                static size_t cap_buf = 0;
+                if (cap_buf < n_out) {
+                    if (buf) cudaFree(buf);
+                    cudaMalloc((void**) &buf, n_out * 2);
+                    cap_buf = n_out;
+                }
+                ref = buf;
+                cudaMemsetAsync(ref, 0xff, n_out * 2, st);
+                RowQ none{nullptr, nullptr, nullptr, nullptr};
+                launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, ref, none, st);
+            }
+            if (gate)
+                union_attn_gfx12_kernel<true, BF><<<grid, 256, 0, st>>>(q, pools, tiles, (int) n_q, (int) s.n_head_kv,
+                                                                       (int) s.page_size, attn, q_full, out16, rq);
+            else
+                union_attn_gfx12_kernel<false, BF><<<grid, 256, 0, st>>>(q, pools, tiles, (int) n_q, (int) s.n_head_kv,
+                                                                        (int) s.page_size, attn, q_full, out16, rq);
+            if (ref) {
+                std::vector<uint16_t> a(n_out), b(n_out);
+                cudaStreamSynchronize(st);
+                cudaMemcpy(a.data(), ref, n_out * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(b.data(), out16, n_out * 2, cudaMemcpyDeviceToHost);
+                double err = 0, mag = 0;
+                size_t n_cmp = 0;
+                for (size_t i = 0; i < n_out; ++i) {
+                    if (a[i] == 0xffffu) continue;   // a split-D tile's row (written after this) or a dead query
+                    const float x = __half2float(__ushort_as_half(a[i])), y = __half2float(__ushort_as_half(b[i]));
+                    err = std::max(err, (double) std::fabs(x - y));
+                    mag = std::max(mag, (double) std::fabs(x));
+                    ++n_cmp;
+                }
+                basalt::log::info("basalt", "union check: %zu values, max |port - gfx12| %.3g (max |port| %.3g)", n_cmp, err, mag);
+            }
+            ok = (gate ? launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                       : launch_split_d<true, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st));
+        } else
+#endif
         if (q8)
             ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
