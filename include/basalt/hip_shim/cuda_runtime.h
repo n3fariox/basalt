@@ -72,8 +72,6 @@ using cudaFunction_t = hipFunction_t;
 // Device attributes
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
-#define cudaMemcpy2DAsync hipMemcpy2DAsync
-#define cudaMemcpy2D hipMemcpy2D
 #define cudaMemset2DAsync hipMemset2DAsync
 #define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
 #define cudaStreamCaptureMode hipStreamCaptureMode
@@ -182,6 +180,47 @@ inline hipError_t basalt_flush_stream(hipStream_t s) {
     const hipError_t q = hipStreamQuery(s);
     if (q == hipErrorNotReady && before == hipSuccess) (void) hipGetLastError();
     return hipSuccess;
+}
+// HIP under Windows refuses a 2-D copy (invalid argument) whose rows cross from one mapped piece of a virtual-memory
+// range (hipMemCreate + hipMemMap: the elastic K/V pools) into the next; the same bytes copy as smaller 2-D copies that
+// stay inside a piece.  A refused copy is halved by rows until each part goes through (a single row as a 1-D copy), so
+// only the parts at a piece boundary are split.
+template <typename Copy2D, typename Copy1D>
+inline hipError_t basalt_copy2d_split(char* dst, size_t dpitch, const char* src, size_t spitch, size_t width,
+                                      size_t height, Copy2D copy2d, Copy1D copy1d) {
+    if (height == 0) return hipSuccess;
+    if (height == 1) return copy1d(dst, src, width);
+    const hipError_t e = copy2d(dst, dpitch, src, spitch, width, height);
+    if (e != hipErrorInvalidValue) return e;
+    (void) hipGetLastError();
+    const size_t h = height / 2;
+    const hipError_t a = basalt_copy2d_split(dst, dpitch, src, spitch, width, h, copy2d, copy1d);
+    if (a != hipSuccess) return a;
+    return basalt_copy2d_split(dst + h * dpitch, dpitch, src + h * spitch, spitch, width, height - h, copy2d, copy1d);
+}
+inline cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+                                     cudaMemcpyKind kind, cudaStream_t s = nullptr);
+inline cudaError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+                                cudaMemcpyKind kind) {
+    const hipError_t e = hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+    if (e != hipErrorInvalidValue || !dst || !src || width > dpitch || width > spitch) return e;
+    (void) hipGetLastError();
+    // the parts queued on the null stream, then one wait: a synchronous copy per part costs tens of microseconds
+    const hipError_t q = cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, nullptr);
+    const hipError_t w = hipStreamSynchronize(nullptr);
+    return q != hipSuccess ? q : w;
+}
+inline cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+                                     cudaMemcpyKind kind, cudaStream_t s) {
+    const hipError_t e = hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, s);
+    if (e != hipErrorInvalidValue || !dst || !src || width > dpitch || width > spitch) return e;
+    (void) hipGetLastError();
+    return basalt_copy2d_split(
+        static_cast<char*>(dst), dpitch, static_cast<const char*>(src), spitch, width, height,
+        [&](char* d, size_t dp, const char* sp, size_t spp, size_t w, size_t h) {
+            return hipMemcpy2DAsync(d, dp, sp, spp, w, h, kind, s);
+        },
+        [&](char* d, const char* sp, size_t w) { return hipMemcpyAsync(d, sp, w, kind, s); });
 }
 inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
     const hipError_t e = hipGraphLaunch(exec, s);
