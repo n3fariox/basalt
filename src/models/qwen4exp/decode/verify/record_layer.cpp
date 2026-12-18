@@ -127,6 +127,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
             a.part = v_.hc8_part_ + (size_t) t * kHc8PartFloats;
+            // the first read writes the middle's q8_1 rows too (the HIP 8-bit read in its own kernel, else a quantize)
+            a.xq = half == 0 ? (void*) ((uint8_t*) v_.xq_ + (size_t) t * native_q8_1_bytes((int) N, 1)) : nullptr;
         }
         fused_gr_read_multi(fa.data(), n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
@@ -277,9 +279,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (mid_ok) {
             // the middle ran in the mid chain
         } else if (!is_qsa_layer(g, l)) {
-            if (!gdn(l, v, read_q8, gs_split)) return false;
+            if (!gdn(l, v, read_q8 || !dec_hc, gs_split)) return false;   // !dec_hc: gr_read_group wrote them   // !dec_hc: gr_read_group wrote them
         } else {
-            if (!qsa(l, v, read_q8)) return false;
+            if (!qsa(l, v, read_q8 || !dec_hc)) return false;
         }
     } catch (const std::exception& e) {
         err = "verify layer " + std::to_string(l) + ": " + e.what();

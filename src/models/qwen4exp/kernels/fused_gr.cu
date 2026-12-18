@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "smem_opt_in.cuh"
@@ -82,10 +83,17 @@ static void a3b_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, v
 
 // the entry points, to the active shape's copy
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf, int stamp_i0) {
+    hc8_gr_wrote_xq(true);
     switch (shape_index()) {
         case kMoeShape: q4_moe::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0); break;
         case kA3bShape: a3b_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0); break;
         default: q4_flash::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    }
+    // the q8_1 rows asked for and not written by the read itself (a read that is not the HIP split 8-bit one): the
+    // plain quantize over the window's mixed rows (contiguous, as the callers lay them out)
+    if (n_tok > 0 && a[0].xq != nullptr && !hc8_gr_wrote_xq()) {
+        const int n = models::qwen4exp::active_shape().embd;
+        native_quantize_q8_1(a[0].mixed, a[0].xq, n, n_tok, stream);
     }
 }
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {

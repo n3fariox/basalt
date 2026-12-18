@@ -16,6 +16,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -40,6 +41,7 @@ struct Hc8Gr {
     float* inj_out[MT];
     float* mixed[MT];
     float* part[MT];   // the HIP split read's partials (hc8_down3 / hc8_up5), or null
+    void* xq[MT];      // the HIP split read's q8_1 rows of mixed (n / 32 blocks a token), or null
     const float* w_norm;
     const int8_t* qd;
     const uint16_t* sd;
@@ -54,6 +56,8 @@ struct Hc8Gr {
     float eps;
 };
 
+struct Hc8Q81 { half2 ds; int8_t qs[32]; };   // block_q8_1
+thread_local bool t_hc8_wrote_xq = false;
 __device__ __forceinline__ float s8(uint32_t w, int j) { return (float) (int) (int8_t) (w >> (8 * j)); }
 __device__ __forceinline__ float f16f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 
@@ -442,15 +446,22 @@ __global__ void __launch_bounds__(128) hc8_down3_kernel(Hc8Gr p) {
         else if (blockIdx.y == 0) pt[p.hc * nrows + c] = v;
     }
 }
-// up5: up4 with every global load issued at entry: the weights, the partials (into shared memory in one pass) and
-// the epilogue's R, w_norm, bo and pending weight (thread (t, dd, c), c fastest); the streams summed by shuffles.
+// up5: a block takes 32 columns d over the hc streams (128 rows of q_up, 2 lanes a row, 16-byte chunks k = j + 2 m),
+// with every global load issued at entry: the weights, the partials (into shared memory in one pass) and the
+// epilogue's R, w_norm, bo and pending weight (items (t, dd, c), c fastest, strided over the block); lo, rs and the
+// injection finished from the partials (block 0 writes them out), the streams summed by shuffles, and with p.xq each
+// token's 32 mixed values quantized to its q8_1 block as native_quantize_q8_1 does (one warp, lane = column).
+constexpr int UP5_DB = 32, UP5_LPR = 2, UP5_THREADS = UP5_DB * MAX_HC * UP5_LPR;
 template <int TT>
-__global__ void __launch_bounds__(256) hc8_up5_kernel(Hc8Gr p) {
+__global__ void __launch_bounds__(UP5_THREADS) hc8_up5_kernel(Hc8Gr p) {
     float* const* part = p.part;
-    constexpr int DB = 8, LPR = 8, MAXK = (MAX_LR / 16 + LPR - 1) / LPR, PMAX = MAX_HC * (MAX_LR + MAX_HC) + MAX_HC;
+    constexpr int DB = UP5_DB, LPR = UP5_LPR, NT = UP5_THREADS, MAXK = (MAX_LR / 16 + LPR - 1) / LPR;
+    constexpr int PMAX = MAX_HC * (MAX_LR + MAX_HC) + MAX_HC, EPT = (TT * DB * MAX_HC + NT - 1) / NT;
+    static_assert(NT % (DB * MAX_HC) == 0 || EPT == 1, "an epilogue item's stream lanes stay in one warp");
     __shared__ __align__(16) float slo[TT][MAX_LR];
     __shared__ float spart[TT][PMAX];
     __shared__ float sg[TT][MAX_HC][DB];
+    __shared__ float smix[TT][DB];
     const int nrows = p.lr + p.ninj, t0 = p.t_base + (int) blockIdx.z * TT, U = p.lr / 16, np = p.hc * nrows + p.hc;
     const int rr = threadIdx.x / LPR, j = threadIdx.x % LPR, c = rr / DB, dd = rr % DB, d = blockIdx.x * DB + dd;
     const bool live = c < p.hc && d < p.n;
@@ -467,25 +478,28 @@ __global__ void __launch_bounds__(256) hc8_up5_kernel(Hc8Gr p) {
             }
         }
     }
-    // the epilogue's thread (t, ed, ec): ec fastest, MAX_HC of them a column
-    const int et = threadIdx.x / (DB * MAX_HC), ed = (threadIdx.x / MAX_HC) % DB, ec = threadIdx.x % MAX_HC;
-    const int edc = blockIdx.x * DB + ed;
-    const bool elive = et < TT && ec < p.hc && edc < p.n;
-    float er = 0.0f, ewn = 0.0f, ebo = 0.0f, epw = 0.0f;
-    if (elive) {
-        const size_t i = (size_t) ec * p.n + edc;
-        er = p.R[t0 + et][i];
-        ewn = p.w_norm[i];
-        if (p.apply) { ebo = p.bo[t0 + et][edc]; epw = p.inj_prev[t0 + et][ec]; }
+    // epilogue item e = threadIdx.x + NT * q: token e / (DB * MAX_HC), column (e / MAX_HC) % DB, stream e % MAX_HC
+    float er[EPT], ewn[EPT], ebo[EPT], epw[EPT];
+#pragma unroll
+    for (int q = 0; q < EPT; ++q) {
+        const int e = threadIdx.x + NT * q, et = e / (DB * MAX_HC), ed = (e / MAX_HC) % DB, ec = e % MAX_HC;
+        const int edc = blockIdx.x * DB + ed;
+        er[q] = ewn[q] = ebo[q] = epw[q] = 0.0f;
+        if (et < TT && ec < p.hc && edc < p.n) {
+            const size_t i = (size_t) ec * p.n + edc;
+            er[q] = p.R[t0 + et][i];
+            ewn[q] = p.w_norm[i];
+            if (p.apply) { ebo[q] = p.bo[t0 + et][edc]; epw[q] = p.inj_prev[t0 + et][ec]; }
+        }
     }
 #pragma unroll
     for (int t = 0; t < TT; ++t) {
         const float* pt = part[t0 + t];
 #pragma unroll 4
-        for (int i = threadIdx.x; i < np; i += blockDim.x) spart[t][i] = pt[i];
+        for (int i = threadIdx.x; i < np; i += NT) spart[t][i] = pt[i];
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < TT * p.lr; i += blockDim.x) {
+    for (int i = threadIdx.x; i < TT * p.lr; i += NT) {
         const int t = i / p.lr, k = i % p.lr;
         float v = 0.0f;
         for (int cc = 0; cc < p.hc; ++cc)
@@ -495,7 +509,7 @@ __global__ void __launch_bounds__(256) hc8_up5_kernel(Hc8Gr p) {
         if (blockIdx.x == 0) p.lo[t0 + t][k] = l;
     }
     if (blockIdx.x == 0)
-        for (int i = threadIdx.x; i < TT * (p.ninj + p.hc); i += blockDim.x) {
+        for (int i = threadIdx.x; i < TT * (p.ninj + p.hc); i += NT) {
             const int t = i / (p.ninj + p.hc), k = i % (p.ninj + p.hc);
             if (k < p.ninj) {
                 float v = 0.0f;
@@ -533,34 +547,62 @@ __global__ void __launch_bounds__(256) hc8_up5_kernel(Hc8Gr p) {
 #pragma unroll
     for (int t = 0; t < TT; ++t) {
         float v = g[t];
-        v += __shfl_xor_sync(0xffffffffu, v, 4);
-        v += __shfl_xor_sync(0xffffffffu, v, 2);
         v += __shfl_xor_sync(0xffffffffu, v, 1);
-        if (j == 0 && c < MAX_HC) sg[t][c][dd] = v;
+        if (j == 0) sg[t][c][dd] = v;
     }
     __syncthreads();
-    float m = 0.0f;
-    if (et < TT) {
-        if (elive) {
-            float v = er;
+#pragma unroll
+    for (int q = 0; q < EPT; ++q) {
+        const int e = threadIdx.x + NT * q, et = e / (DB * MAX_HC), ed = (e / MAX_HC) % DB, ec = e % MAX_HC;
+        const int edc = blockIdx.x * DB + ed;
+        float m = 0.0f;
+        if (et < TT && ec < p.hc && edc < p.n) {
+            float v = er[q];
             if (p.apply) {
-                v = fmaf(ebo, 2.0f / (1.0f + expf(-epw / (float) p.hc)), v);
+                v = fmaf(ebo[q], 2.0f / (1.0f + expf(-epw[q] / (float) p.hc)), v);
                 p.R_out[t0 + et][(size_t) ec * p.n + edc] = v;
             }
-            const float xn = v * ewn * rsqrtf(spart[et][p.hc * nrows + ec] / (float) p.n + p.eps);
+            const float xn = v * ewn[q] * rsqrtf(spart[et][p.hc * nrows + ec] / (float) p.n + p.eps);
             m = xn * (1.0f / (1.0f + expf(-sg[et][ec][ed])));
         }
+        // the streams in order c = 0, 1, 2, 3 (a + b, then + c, then + d)
+        const float m1 = __shfl_down_sync(0xffffffffu, m, 1), m2 = __shfl_down_sync(0xffffffffu, m, 2),
+                    m3 = __shfl_down_sync(0xffffffffu, m, 3);
+        if (et < TT && ec == 0 && edc < p.n) {
+            const float mv = (((m + m1) + m2) + m3) / (float) p.hc;
+            p.mixed[t0 + et][edc] = mv;
+            smix[et][ed] = mv;
+        }
     }
-    // the streams in order c = 0, 1, 2, 3 (a + b, then + c, then + d)
-    const float m1 = __shfl_down_sync(0xffffffffu, m, 1), m2 = __shfl_down_sync(0xffffffffu, m, 2),
-                m3 = __shfl_down_sync(0xffffffffu, m, 3);
-    if (et < TT && ec == 0 && edc < p.n) p.mixed[t0 + et][edc] = (((m + m1) + m2) + m3) / (float) p.hc;
+    if (p.xq[t0] == nullptr) return;
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int t = warp; t < TT; t += NT / 32) {   // DB == 32: the block's columns are one q8_1 block of each token
+        const float xi = smix[t][lane];
+        float amax = fabsf(xi), sum = xi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
+            sum += __shfl_xor_sync(0xffffffffu, sum, o, 32);
+        }
+        const float d = q8_1_finite(amax / 127.0f);
+        Hc8Q81* y = reinterpret_cast<Hc8Q81*>(p.xq[t0 + t]) + blockIdx.x;
+        y->qs[lane] = q8_1_quant(xi, d, amax);
+        if (lane == 0) y->ds = q8_1_ds(d, sum);
+    }
 }
 #endif
 
 }  // namespace
 
+bool hc8_gr_wrote_xq(bool clear) {
+    const bool w = t_hc8_wrote_xq;
+    if (clear) t_hc8_wrote_xq = false;
+    return w;
+}
+
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
+    t_hc8_wrote_xq = false;
     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
     Hc8View vd, vu, vi;
     if (!hc8_view(a[0].w_down, vd)) return false;
@@ -603,22 +645,24 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     bool split = a[0].part != nullptr && p.lr % 16 == 0 && p.n % 16 == 0 && p.hc * (p.lr + p.ninj) + p.hc <= kHc8PartFloats;
     for (int t = 0; t < n_tok; ++t) split = split && a[t].part != nullptr;
     if (split) {
-        for (int t = 0; t < n_tok; ++t) p.part[t] = a[t].part;
+        const bool want_xq = a[0].xq != nullptr && p.n % UP5_DB == 0;
+        for (int t = 0; t < n_tok; ++t) { p.part[t] = a[t].part; p.xq[t] = want_xq ? a[t].xq : nullptr; }
         constexpr int ST = 4, RB = 4;
-        const unsigned groups = (unsigned) ((p.lr + p.ninj + RB - 1) / RB), ucols = (unsigned) ((p.n + 7) / 8);
+        const unsigned groups = (unsigned) ((p.lr + p.ninj + RB - 1) / RB), ucols = (unsigned) ((p.n + UP5_DB - 1) / UP5_DB);
+        t_hc8_wrote_xq = want_xq;
         const int sfull = n_tok / ST, srest = n_tok % ST;
         if (sfull > 0) {
             p.t_base = 0;
             hc8_down3_kernel<ST, RB><<<dim3((unsigned) p.hc, groups, (unsigned) sfull), 128, 0, st>>>(p);
-            hc8_up5_kernel<ST><<<dim3(ucols, 1, (unsigned) sfull), 256, 0, st>>>(p);
+            hc8_up5_kernel<ST><<<dim3(ucols, 1, (unsigned) sfull), UP5_THREADS, 0, st>>>(p);
         }
         p.t_base = sfull * ST;
         const dim3 dg((unsigned) p.hc, groups), ug(ucols);
         switch (srest) {
             case 0: break;
-            case 1: hc8_down3_kernel<1, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<1><<<ug, 256, 0, st>>>(p); break;
-            case 2: hc8_down3_kernel<2, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<2><<<ug, 256, 0, st>>>(p); break;
-            default: hc8_down3_kernel<3, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<3><<<ug, 256, 0, st>>>(p); break;
+            case 1: hc8_down3_kernel<1, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<1><<<ug, UP5_THREADS, 0, st>>>(p); break;
+            case 2: hc8_down3_kernel<2, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<2><<<ug, UP5_THREADS, 0, st>>>(p); break;
+            default: hc8_down3_kernel<3, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<3><<<ug, UP5_THREADS, 0, st>>>(p); break;
         }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
