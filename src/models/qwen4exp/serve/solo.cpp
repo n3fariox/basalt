@@ -205,6 +205,11 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         return {Status::Error, e};
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
+    if (++solo_prof_n_ >= 256) {   // --profile: a solo request has no batch round to print the window's GPU stages
+        solo_prof_n_ = 0;
+        const std::string pr = ver.profile_report();
+        if (!pr.empty()) basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
+    }
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;
