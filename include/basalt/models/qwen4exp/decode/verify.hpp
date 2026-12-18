@@ -721,6 +721,7 @@ private:
     int32_t last_tokens_[basalt::kernels::kVerifyMaxT] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
+    int serial_mask_ = 0;   // --exp serial_branches: the side streams left out (lifecycle.cpp)
     cudaStream_t sh_cs_ = nullptr;
     cudaStream_t sh_hi_ = nullptr;   // the shared expert's side stream at the greatest priority
     cudaStream_t sh_hi2_ = nullptr;  // its up projection's, beside the gate projection

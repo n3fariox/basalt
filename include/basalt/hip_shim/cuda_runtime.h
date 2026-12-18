@@ -173,7 +173,21 @@ inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph
     return hipGraphInstantiate(exec, graph, errNode, logBuffer, bufferSize);
 }
 #define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
-#define cudaGraphLaunch hipGraphLaunch
+// HIP under Windows holds a stream's work back until a call on that stream asks for its state (a kernel spinning on
+// a host word was seen not to start within a second of its launch): a graph's kernels wait on doorbells the host
+// raises as it sees their progress, so the launch hands the work to the GPU at once.  The query's "not ready"
+// leaves no error behind.
+inline hipError_t basalt_flush_stream(hipStream_t s) {
+    const hipError_t before = hipPeekAtLastError();
+    const hipError_t q = hipStreamQuery(s);
+    if (q == hipErrorNotReady && before == hipSuccess) (void) hipGetLastError();
+    return hipSuccess;
+}
+inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
+    const hipError_t e = hipGraphLaunch(exec, s);
+    if (e == hipSuccess) (void) basalt_flush_stream(s);
+    return e;
+}
 template <typename F>
 inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, F func) {
     const hipError_t e = hipFuncGetAttributes(attr, reinterpret_cast<const void*>(func));

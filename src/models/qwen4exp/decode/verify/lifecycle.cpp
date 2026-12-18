@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "basalt/kernels/scratch_warm.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -534,6 +535,37 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         for (auto& e : qev_) qok = qok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
         if (!qok) { err = "verify: QSA branch stream create failed"; return false; }
     }
+    {   // a HIP graph with a branch runs each node far slower than a chain of them (25 us against 0.15 us a kernel
+        // on the 9070 XT under Windows): there the window records without the side streams, on the paths it takes
+        // when they are absent (as under --profile).  --exp serial_branches=MASK: 1 the shared expert's, the GDN
+        // z's, the QSA's and the PLE's branches, 2 the MoE ring's, 4 the lazy commit's.
+#if defined(BASALT_HIP)
+        constexpr double kSerialDefault = 7;
+#else
+        constexpr double kSerialDefault = 0;
+#endif
+        serial_mask_ = (int) basalt::core::exp_flag("serial_branches", kSerialDefault);
+        const auto drop = [](cudaStream_t& q) {
+            if (q != nullptr) cudaStreamDestroy(q);
+            q = nullptr;
+        };
+        if (serial_mask_ & 1) {
+            drop(sh_cs_);
+            drop(sh_hi_);
+            drop(sh_hi2_);
+            drop(ple_s_);
+            drop(ple_s2_);
+            for (auto& q : qs_) drop(q);
+        }
+        if (serial_mask_ & 2) drop(ring_hi_);
+        if (serial_mask_ & 4) drop(lz_s_);
+        if (serial_mask_ != 0) basalt::log::info("basalt verify", "no side branches in the window's graph (mask %d)", serial_mask_);
+    }
+    // HIP grows a stream's scratch only once the stream is idle: grown inside a window's graph, behind a wait on a word
+    // the host raises after the launch, it never is (basalt/kernels/scratch_warm.hpp).  The window's streams take
+    // their largest scratch now.
+    for (cudaStream_t q : {cs_, cm_, sh_cs_, sh_hi_, sh_hi2_, ring_hi_, lz_s_, ple_s_, ple_s2_, qs_[0], qs_[1], qs_[2]})
+        if (q != nullptr) (void) basalt::kernels::scratch_warm(q);
     // Check whether 100% of experts across [lb_, le_) are resident in this stage's VRAM cache.
     // When true, every layer plans on device and writes directly into parts_ without any CPU doorbells,
     // wait_flag_ge spins, PCIe empty launches, or moe_hit_add copies.
