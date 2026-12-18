@@ -47,6 +47,8 @@ int Engine::init_slots() {
     for (Chain& c : chains_) c.commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot)
     batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
+    // without a drafter, prompt lookup still fills windows: the drafter calls answer NotImplemented, the windows widen
+    lookup_spec = !mtp_on && !df_on && o.suffix_draft > 0 && S >= 2;
     S_all = S;
     bt_draft = 0;
     bt_slotwin = 0;
@@ -78,7 +80,7 @@ int Engine::init_slots() {
 // A card that keeps experts out of VRAM plans them on the host, so its windows hold at most a slot's draft rows: the
 // row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
 void Engine::warm_host_planned_graphs() {
-    if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
+    if (solo() || turns || ver.zero_doorbell() || !(batch_spec || lookup_spec) || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
     const auto t0 = Clock::now();
     std::string err;
     if (!graph_room(kHostPlannedWarmBytes, err)) {

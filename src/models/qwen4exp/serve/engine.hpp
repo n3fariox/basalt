@@ -432,6 +432,7 @@ private:
     std::vector<std::array<int32_t, 3>> peer_due{};
     int64_t peer_due_off{}, peer_due_lent_n{};
     bool batch_spec{};
+    bool lookup_spec{};   ///< no drafter, but prompt lookup (--suffix-draft) proposes windows of up to S rows
     /// the solo conversation's draft K/V waits in slot 0's store while a request in another slot holds the main one
     bool solo_draft_in0{};
     int S_all{};
