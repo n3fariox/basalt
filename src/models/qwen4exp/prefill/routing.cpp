@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "pf_prof.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -61,9 +62,13 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
             guess_for = l + 1;
         }
     }
+    pf_mark("router", m.cs);
     if (!shared_expert(v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
+    pf_mark("shared expert", m.cs);
     Experts experts(*this, l);
-    return experts.execute();
+    const bool ok = experts.execute();
+    pf_mark("routed experts", m.cs);
+    return ok;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::group() {

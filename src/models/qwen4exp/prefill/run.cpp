@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "pf_prof.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -16,8 +17,11 @@ using namespace detail;
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
+    pf_begin(impl_->cs);
     Run run(*this, tokens, n, pos0, err);
-    return run.execute();
+    const bool ok = run.execute();
+    if (ok) pf_report((long long) n);
+    return ok;
 }
 
 bool Prefill::Run::execute() {

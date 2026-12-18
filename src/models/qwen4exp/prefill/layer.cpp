@@ -1,4 +1,5 @@
 #include "basalt/kernels/fp8_gemm.hpp"
+#include "pf_prof.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -51,6 +52,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    pf_mark("ple + layer entry", m.cs);
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -124,6 +126,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
                         (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
+        pf_mark(half == 0 ? "hc read 0" : "hc read 1", m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
@@ -134,6 +137,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!gdn(v)) return false;
         } else if (half == 0) {
             if (!qsa(v)) return false;
+            pf_mark("qsa", m.cs);
         } else {
             if (!moe(l, v)) return false;
         }
@@ -167,6 +171,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
+        pf_mark(half == 0 ? "hc write 0" : "combine + hc write 1", m.cs);
         m.comb = HcCombine{};
         if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
             r_widen(m.Rb, T * D, m.cs);

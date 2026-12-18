@@ -39,6 +39,9 @@
 
 namespace basalt::prefill {
 #if defined(BASALT_HIP)
+}  // namespace basalt::prefill
+#include "wmma_gemm.cuh"
+namespace basalt::prefill {
 // HIP has no cuBLAS here (the Windows package would have to carry rocBLAS and its kernel library), so the product is
 // an in-tree kernel: Y[t, n] = beta Y[t, n] + sum_k X[t, k] W[n, k], 16-bit inputs widened to FP32, FP32 sums in k order
 // per output.  A plain shared-memory tiling: correct first; RDNA4's WMMA is the fast form still to come.
@@ -145,8 +148,32 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     product(CUDA_R_16BF, X, W, Y, T, N, K, ldy, beta, "gemm_xwt bf16");
 }
 
+// RDNA4 (gfx12): the WMMA kernel (wmma_gemm.cuh); asked once per device
+bool wmma_device() {
+    static int dev_cached = -1;
+    static bool ok = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (dev != dev_cached) {
+        hipDeviceProp_t prop{};
+        ok = hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 &&
+             basalt::core::exp_flag("pf_scalar_gemm", 0) == 0;
+        (void) cudaGetLastError();
+        dev_cached = dev;
+    }
+    return ok;
+}
+
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
+    if (wmma_device() && wmma::wmma_gemm_ok(X, W, K)) {
+        wmma::gemm_xwt(type == CUDA_R_16BF, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            basalt::log::error("basalt", "prefill gemm (WMMA): %s: %s", what, cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+    }
     const dim3 grid((unsigned) ((N + kTile - 1) / kTile), (unsigned) ((T + kTile - 1) / kTile));
     if (type == CUDA_R_16BF)
         gemm_xwt_kernel<true><<<grid, kThreads, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, beta);
