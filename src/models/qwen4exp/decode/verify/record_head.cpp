@@ -46,6 +46,7 @@ bool Verifier::WindowRecorder::head() {
                 a.rs = v_.rs_ + t * HC;
                 a.inject_out = v_.head_inj_;
                 a.mixed = v_.head_mixed_ + t * N;
+                a.part = v_.hc8_part_ + (size_t) t * kHc8PartFloats;
             }
             if (dec_hc) {
                 HcFusedArgs h;

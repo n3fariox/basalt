@@ -246,6 +246,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
     inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
     lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
+    hc8_part_ = b.take<float>(T * (uint64_t) basalt::kernels::kHc8PartFloats);
     xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
     sh_xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
     qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);

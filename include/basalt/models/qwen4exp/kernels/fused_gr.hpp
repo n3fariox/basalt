@@ -36,6 +36,7 @@ struct FusedGrArgs {
     float* rs = nullptr;               ///< workspace, hc floats
     float* inject_out = nullptr;       ///< hc floats (when w_inject)
     float* mixed = nullptr;            ///< n_embd
+    float* part = nullptr;             ///< HIP: the 8-bit read's per-stream partials, kHc8PartFloats, or null (the older kernels)
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
@@ -55,6 +56,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 /// no copy.  fused_gr_read, fused_gr_read_multi and gr_read take this path for such matrices.
 /// Up to kHc8MaxT tokens in one call: tiles of 8 tokens side by side.
 constexpr int kHc8MaxT = 64;
+/// floats of FusedGrArgs::part a token: hc * (hc_lr + hc) dot products and hc sums of squares, at hc 4 and hc_lr 512
+constexpr int kHc8PartFloats = 4 * (512 + 4) + 4;
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream);
 /// The multi read's variants, all computing every output with the plain read's operations in its order, so bitwise
 /// the plain read's and the single-token read's: plain (the norm one block per token, the down projection on 41 blocks), split (the norm
