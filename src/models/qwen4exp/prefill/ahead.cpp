@@ -47,19 +47,29 @@ void Prefill::Run::Chunk::copy_ahead(int64_t L) {
     cudaEventRecord(m.ahead_ev, m.cs);
     cudaStreamWaitEvent(m.copy, m.ahead_ev, 0);
     int k = 0;
+    int last_used = -1;
+    std::vector<int> copied_sl;   // one event covers the burst (the copy stream is in order)
     for (size_t i = 0; i < want.size() && k < ahead_n; ++i) {
         const int32_t e = want[i].second;
         const uint8_t* bl = m.src->blob(L, e);
         if (bl == nullptr) continue;
         const int sl = STAGE + b * ahead_n + k++;
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+        if (m.stage_live[sl] && m.used_of[sl] != last_used) {   // one wait per release event
+            cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+            last_used = m.used_of[sl];
+        }
         cudaMemcpyAsync(m.stage_dev[sl], bl, (size_t) lay0.blob_size(L, e), cudaMemcpyHostToDevice, m.copy);
-        cudaEventRecord(m.copied[sl], m.copy);
-        m.copied_of[sl] = sl;
+        copied_sl.push_back(sl);
         m.stage_live[sl] = true;
         slot_of[(size_t) e] = sl;
         ++owner.stats_.experts_streamed;
         ++owner.stats_.experts_dma;
+    }
+    if (!copied_sl.empty()) {
+        const int tail = copied_sl.back();
+        cudaEventRecord(m.copied[tail], m.copy);
+        for (const int sl : copied_sl) m.copied_of[sl] = tail;
+        (void) cudaStreamQuery(m.copy);
     }
 }
 

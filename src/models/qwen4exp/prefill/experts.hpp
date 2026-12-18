@@ -230,6 +230,14 @@ struct Prefill::Run::Chunk::Experts::Group {
     const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;
     const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
     int stage_next = 0;
+    // the staged walk's copies since the last event (one event covers them: the copy stream is in order), from
+    // entry open_first on; the copy stream's last release wait and the compute stream's last copy wait (one each per
+    // event, not per expert: a sync point costs ~95 us on HIP under Windows)
+    int open_g[STAGE];
+    int n_open = 0;
+    size_t open_first = 0;
+    int last_used_wait = -1, last_copied_wait = -1;
+    void close_stage_group();
     std::vector<int> stage_of, job_of;
     Chunk::StagerDone stager_done{nullptr};
     // In the streamed walk an MMQ group is gathered in ONE launch, after ONE wait on its last

@@ -70,30 +70,47 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     const size_t ebytes = (size_t) lay.blob_size(l, e);
+    const auto wait_slot = [&] {
+        if (m.stage_live[sl] && m.used_of[sl] != last_used_wait) {
+            cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+            last_used_wait = m.used_of[sl];
+        }
+    };
     if (via != nullptr) {
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+        wait_slot();
         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, ebytes, m.copy);
         else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device, ebytes, m.copy);
         ++owner.stats_.experts_dma;
     } else if (pinned) {
         // DMA straight from the page-locked arena: the copy stream only waits for the slot
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+        wait_slot();
         cudaMemcpyAsync(m.stage_dev[sl], b, ebytes, cudaMemcpyHostToDevice, m.copy);
         ++owner.stats_.experts_dma;
     } else {
         // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
         const uint8_t* hb = m.stager->wait(job_of[j]);
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+        wait_slot();
         cudaMemcpyAsync(m.stage_dev[sl], hb, ebytes, cudaMemcpyHostToDevice, m.copy);
         m.stager->issued_one(job_of[j], m.copy);
     }
-    cudaEventRecord(m.copied[sl], m.copy);
-    m.copied_of[sl] = sl;
+    if (n_open == 0) open_first = j;
+    open_g[n_open++] = sl;
+    static const int kGroup = std::max(1, std::min<int>((int) basalt::core::exp_flag("stage_group", 8), STAGE));
+    if (n_open >= kGroup) close_stage_group();
     m.stage_live[sl] = true;
     stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);
     ++owner.stats_.experts_streamed;
     return true;
+}
+
+void Prefill::Run::Chunk::Experts::Group::close_stage_group() {
+    if (n_open == 0) return;
+    const int tail = open_g[n_open - 1];
+    cudaEventRecord(m.copied[tail], m.copy);
+    for (int i = 0; i < n_open; ++i) m.copied_of[open_g[i]] = tail;
+    n_open = 0;
+    (void) cudaStreamQuery(m.copy);   // the queued copies reach the engine
 }
 
 bool Prefill::Run::Chunk::Experts::Group::walk() {
@@ -118,10 +135,16 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                                     : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 if (!compute(j, bd, -1)) return false;
             } else {
-                if (!nowait) cudaStreamWaitEvent(m.cs, m.copied[m.copied_of[stage_of[j]]], 0);
+                if (n_open > 0 && j >= open_first) close_stage_group();   // its copy's event, now
+                const int ev = m.copied_of[stage_of[j]];
+                if (!nowait && ev != last_copied_wait) {   // consecutive copies share their group's event
+                    cudaStreamWaitEvent(m.cs, m.copied[ev], 0);
+                    last_copied_wait = ev;
+                }
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }
+        close_stage_group();
     } else {
         // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
         // pick only gives its slot back
