@@ -1,3 +1,4 @@
+#include "pf_prof.hpp"
 #include "experts.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -28,15 +29,18 @@ bool Prefill::Run::Chunk::Experts::execute() {
             return false;
         }
     }
+    pf_mark("experts walk", m.cs);
     return finish();
 }
 
 bool Prefill::Run::Chunk::Experts::Group::execute() {
     if (!group()) return false;
+    pf_mark("experts group", m.cs);
     if (!cpu_start()) return false;
     prepare_products();
     if (!peer_experts()) return false;
     if (!start_staging()) return false;
+    pf_mark("experts staging", m.cs);
     return walk();
 }
 

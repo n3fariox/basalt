@@ -234,6 +234,135 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
     gr_up_mix_block(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
                     (int64_t) blockIdx.y, um_smem);
 }
+#if defined(BASALT_HIP)
+// gr_up_mix on RDNA4 (gfx12) WMMA: the product transposed, gate^T = w_up . lo^T, so both operands are rows read
+// straight from memory (A: lane l holds w_up row l % 16, k (l / 16) * 8 .. + 7; B: lane l holds token l % 16, the
+// same k) and a lane's accumulator is one token's eight adjacent d (rows (l / 16) * 8 + i) of each stream - the
+// mix reads and writes 16-byte runs with no transpose.  A block: 64 d x 128 tokens, a wave 16 d x 64 tokens of all
+// HC streams.  No LDS: a block's waves share their fragments through the cache.
+constexpr int UG_BD = 64, UG_BM = 128, UG_KS = LR / 16;
+static_assert(N % UG_BD == 0 && LR % 32 == 0, "gr_up_mix_gfx12 tiles");
+typedef short ug_s8v __attribute__((ext_vector_type(8)));
+typedef float ug_f8v __attribute__((ext_vector_type(8)));
+template <class RT>
+__global__ void __launch_bounds__(256) gr_up_mix_gfx12_kernel(const uint16_t* __restrict__ lo16,
+                                                             const uint16_t* __restrict__ w_up, const RT* __restrict__ R,
+                                                             const float* __restrict__ rs, const float* __restrict__ w,
+                                                             float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                                                             uint16_t* __restrict__ mixed_h,
+                                                             uint16_t* __restrict__ mixed16_lo, int64_t T) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int db = (int) blockIdx.x * UG_BD + (wave & 3) * 16;           // the wave's 16 d
+    const int64_t tb = (int64_t) blockIdx.y * UG_BM + (wave >> 2) * 64;   // and 64 tokens
+    const int r = lane & 15, kh = (lane >> 4) * 8;
+    const uint16_t* ap[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) ap[c] = w_up + (int64_t) (c * N + db + r) * LR + kh;
+    const uint16_t* bp[4];
+    bool bok[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int64_t t = tb + j * 16 + r;
+        bok[j] = t < T;
+        bp[j] = lo16 + (bok[j] ? t : 0) * LR + kh;
+    }
+    ug_f8v acc[HC][4];
+#pragma unroll
+    for (int c = 0; c < HC; ++c)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[c][j] = ug_f8v{0, 0, 0, 0, 0, 0, 0, 0};
+    const ug_s8v zero = ug_s8v{0, 0, 0, 0, 0, 0, 0, 0};
+    ug_s8v a0[HC], b0[4], a1[HC], b1[4];
+    auto load = [&](ug_s8v (&a)[HC], ug_s8v (&b)[4], int ks) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) a[c] = *reinterpret_cast<const ug_s8v*>(ap[c] + ks * 16);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) b[j] = bok[j] ? *reinterpret_cast<const ug_s8v*>(bp[j] + ks * 16) : zero;
+    };
+    auto mma = [&](const ug_s8v (&a)[HC], const ug_s8v (&b)[4]) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[c][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a[c], b[j], acc[c][j]);
+    };
+    load(a0, b0, 0);
+#pragma unroll 1
+    for (int ks = 0; ks < UG_KS; ks += 2) {
+        load(a1, b1, ks + 1);
+        mma(a0, b0);
+        if (ks + 2 < UG_KS) load(a0, b0, ks + 2);
+        mma(a1, b1);
+    }
+    // the mix: lane l, token tile j: token tb + 16 j + l % 16, d = db + (l / 16) * 8 + i
+    const int d = db + kh;
+    float wn[HC][8];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float4 w0 = *reinterpret_cast<const float4*>(w + c * N + d), w1 = *reinterpret_cast<const float4*>(w + c * N + d + 4);
+        wn[c][0] = w0.x; wn[c][1] = w0.y; wn[c][2] = w0.z; wn[c][3] = w0.w;
+        wn[c][4] = w1.x; wn[c][5] = w1.y; wn[c][6] = w1.z; wn[c][7] = w1.w;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (!bok[j]) continue;
+        const int64_t t = tb + j * 16 + r;
+        const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+        const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+        float s[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[i] = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float rv8[8];
+            const RT* rp = R + t * D + c * N + d;
+            if constexpr (sizeof(RT) == 2) {
+                const uint4 u = *reinterpret_cast<const uint4*>(rp);
+                const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    rv8[2 * i] = bfv((uint16_t) (uw[i] & 0xffffu));
+                    rv8[2 * i + 1] = bfv((uint16_t) (uw[i] >> 16));
+                }
+            } else {
+                const float4 f0 = *reinterpret_cast<const float4*>(rp), f1 = *reinterpret_cast<const float4*>(rp + 4);
+                rv8[0] = f0.x; rv8[1] = f0.y; rv8[2] = f0.z; rv8[3] = f0.w;
+                rv8[4] = f1.x; rv8[5] = f1.y; rv8[6] = f1.z; rv8[7] = f1.w;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x = rv8[i] * rsc[c] * wn[c][i];   // gr_norm_kernel's value
+                s[i] = fmaf(x, sigm(acc[c][j][i]), s[i]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[i] /= (float) HC;
+        const int64_t o = t * N + d;
+        if (mixed) {
+            *reinterpret_cast<float4*>(mixed + o) = make_float4(s[0], s[1], s[2], s[3]);
+            *reinterpret_cast<float4*>(mixed + o + 4) = make_float4(s[4], s[5], s[6], s[7]);
+        }
+        if (mixed16) {
+            uint32_t hw[4], lw[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint16_t h0 = bf(s[2 * i]), h1 = bf(s[2 * i + 1]);
+                hw[i] = (uint32_t) h0 | ((uint32_t) h1 << 16);
+                lw[i] = (uint32_t) bf_lo(s[2 * i], h0) | ((uint32_t) bf_lo(s[2 * i + 1], h1) << 16);
+            }
+            *reinterpret_cast<uint4*>(mixed16 + o) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            if (mixed16_lo) *reinterpret_cast<uint4*>(mixed16_lo + o) = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+        }
+        if (mixed_h) {
+            uint32_t hw[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) hw[i] = (uint32_t) hf(s[2 * i]) | ((uint32_t) hf(s[2 * i + 1]) << 16);
+            *reinterpret_cast<uint4*>(mixed_h + o) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+        }
+    }
+#endif
+}
+#endif
 // gr_up_mix on the int8 tensor cores (the pack's int8 hc up rows, prefill/i8_gemm.hpp's planes): the same tiles and
 // smem layout with a 16-byte chunk holding 16 int8 values (an m16n8k32 s8 fragment reads what an m16n8k16 b16 one
 // does), the gate value i8_gemm's epilogue, (float) sum * s_token * s_row, and the mix gr_mix_r_kernel's arithmetic -

@@ -6,6 +6,7 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -95,6 +96,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::walk() {
+    static const bool nowait = basalt::core::exp_flag("pf_nowait", 0) != 0;   // profiling: compute without the copies' waits
     if (cpu_maybe) cudaEventRecord(m.cpu_gev[0], m.cs);
     for (int i = 0; i < DQ; ++i) m.dq_of[i] = -1;   // the ring's contents are this layer's
     if (!stream_all) {
@@ -115,7 +117,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                                     : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 if (!compute(j, bd, -1)) return false;
             } else {
-                cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                if (!nowait) cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }
@@ -140,7 +142,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
             if (k < kend && seq[k].e == e) {
                 const int sl = (int) (k % (size_t) m.ring);
                 wait_issued(k);
-                if (!group_gather) {
+                if (!group_gather && !nowait) {
                     cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
                 }
                 if (!compute(j, m.stage_dev[sl], sl)) return false;

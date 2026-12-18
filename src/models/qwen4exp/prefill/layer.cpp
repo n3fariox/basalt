@@ -1,5 +1,6 @@
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "pf_prof.hpp"
+#include "basalt/log.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -106,6 +107,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
             m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
         }
+        pf_mark(half == 0 ? "hc down 0" : "hc down 1", m.cs);
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
@@ -126,7 +128,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
                         (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
-        pf_mark(half == 0 ? "hc read 0" : "hc read 1", m.cs);
+        pf_mark(half == 0 ? "hc up+mix 0" : "hc up+mix 1", m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,

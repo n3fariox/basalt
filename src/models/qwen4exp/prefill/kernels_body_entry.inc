@@ -71,6 +71,16 @@ bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const 
         !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
         return false;
     if (T <= 0) return true;
+#if defined(BASALT_HIP)
+    if (basalt::kernels::gfx12_device() && al(R, 16) && al(w_norm, 16) && al(mixed, 16) && al(mixed16, 16) &&
+        al(mixed_h, 16) && al(mixed16_lo, 16)) {
+        const dim3 g12(N / UG_BD, (unsigned) ((T + UG_BM - 1) / UG_BM));
+        gr_up_mix_gfx12_kernel<RT><<<g12, 256, 0, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16,
+                                                                           mixed_h, mixed16_lo, T);
+        check("gr_up_mix_gfx12");
+        return true;
+    }
+#endif
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
     gr_up_mix_kernel<RT><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h,
                                                                         mixed16_lo, T);
