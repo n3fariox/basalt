@@ -8,6 +8,8 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <algorithm>
+#include <mutex>
 #include <cstring>
 #include <limits>
 
@@ -149,11 +151,53 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
 
 // An array of a session's shared range (QsaState::page_mul > 1) has its pages `stride` bytes apart; the image holds them end to
 // end. Bytes [at, at + n) of the image side against the array's pages (to_dev: the image is the source).
+// A device buffer the strided pages are gathered into (or scattered from) for one contiguous host copy: a 2-D copy
+// between the card and pageable RAM ran at ~0.17 GB/s on HIP under Windows (2 KB rows: 6 MB in 36 ms, a 12K-token
+// conversation's parking ~0.75 s); a 2-D copy on the card and a plain one across move the same bytes in ~1 ms.  One
+// per device, grown as needed and kept; the lock covers its use.
+struct Scratch {
+    std::mutex mu;
+    void* p[64] = {};
+    size_t n[64] = {};
+};
+Scratch& scratch() {
+    static Scratch s;
+    return s;
+}
+void* scratch_buffer(size_t n) {   // under scratch().mu
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return nullptr; }
+    Scratch& s = scratch();
+    if (s.n[dev] >= n) return s.p[dev];
+    if (s.p[dev]) cudaFree(s.p[dev]);
+    s.p[dev] = nullptr;
+    s.n[dev] = 0;
+    const size_t want = std::max<size_t>(n, (size_t) 16 << 20);
+    if (cudaMalloc(&s.p[dev], want) != cudaSuccess) { (void) cudaGetLastError(); s.p[dev] = nullptr; return nullptr; }
+    s.n[dev] = want;
+    return s.p[dev];
+}
+
 bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at, std::string& error) {
     if (!n) return true;
     if (stride == page || page == 0) return to_dev ? transfer(static_cast<uint8_t*>(dev) + at, image, n, error)
                                                    : transfer(image, static_cast<const uint8_t*>(dev) + at, n, error);
     if (!dev || !image) { error = "conversation snapshot: missing state buffer"; return false; }
+    // whether `image` is on the card already (a gather into the scratch, or a device image): then no staging
+    cudaPointerAttributes pa{};
+    const bool image_dev = cudaPointerGetAttributes(&pa, image) == cudaSuccess && pa.type == cudaMemoryTypeDevice;
+    (void) cudaGetLastError();
+    if (!image_dev && n >= ((size_t) 64 << 10)) {
+        std::lock_guard<std::mutex> lk(scratch().mu);
+        if (void* sb = scratch_buffer(n)) {
+            if (to_dev) {
+                if (!transfer(sb, image, n, error)) return false;
+                return paged_transfer(true, dev, page, stride, sb, n, at, error);
+            }
+            if (!paged_transfer(false, dev, page, stride, sb, n, at, error)) return false;
+            return transfer(image, sb, n, error);
+        }
+    }
     const auto copy2d = [&](size_t first, size_t offset, size_t width, size_t height, size_t done) {
         uint8_t* d = static_cast<uint8_t*>(dev) + first * stride + offset;
         uint8_t* h = static_cast<uint8_t*>(image) + done;
