@@ -30,7 +30,12 @@ inline constexpr VramReserveDefault kQwen4A3bReserve = {
     "qwen4exp-a3b", 544, 544,
     "the graphs, the hit scratch and the head beside an expert cache that already counts what loads after it, where a "
     "full card fails an allocation; a driver that pages device memory keeps qwen4exp's",
-    "544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots"};
+    "544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory; 2560 with HIP on Windows, where the driver moves buffers to system memory on a fuller card), also lowered to 300 on a card with too few slots"};
+
+/// Qwen4-35B-A3B with HIP on Windows: on a fuller card the driver keeps some of the engine's buffers in system memory
+/// (the decode's dense projections ran at half speed).  On a 9070 XT: 700 MiB 88 tok/s; 1536 and 2048 94-106 from run
+/// to run, with an odd request at 50; 2560 102-106 every run.
+inline constexpr int kQwen4A3bHipWindowsReserveMib = 2560;
 
 /// The reserve an unset value shrinks to on a card the default leaves too few expert slots (qwen4exp).
 inline constexpr int kQwen4expSmallCardReserveMib = 300;

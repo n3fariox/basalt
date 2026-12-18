@@ -395,8 +395,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     const bool a3b = shape_of(g) == kA3bShape && !platform::gpu_memory_pages();
-    const program::VramReserve reserve = program::resolve_vram_reserve(
-        o.vram_reserve_given, o.vram_reserve_mib, a3b ? kQwen4A3bReserve.mib : kQwen4expReserve.mib, 0);
+    int model_mib = a3b ? kQwen4A3bReserve.mib : kQwen4expReserve.mib;
+#if defined(BASALT_HIP) && defined(_WIN32)
+    if (shape_of(g) == kA3bShape) model_mib = kQwen4A3bHipWindowsReserveMib;   // as the start (engine_run.cpp)
+#endif
+    const program::VramReserve reserve = program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib, model_mib, 0);
     c.reserve = (uint64_t) reserve.mib * kMiB;
 
     // the weights the start lays out before the cache (read_pack)

@@ -240,9 +240,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
         // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
         const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
+        int model_mib = a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib;
+#if defined(BASALT_HIP) && defined(_WIN32)
+        if (a3b_pack) model_mib = basalt::models::kQwen4A3bHipWindowsReserveMib;   // buffers past it land in system memory
+#endif
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(
-            o.vram_reserve_given, o.vram_reserve_mib,
-            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, vram_floor_mib());
+            o.vram_reserve_given, o.vram_reserve_mib, model_mib, vram_floor_mib());
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }
