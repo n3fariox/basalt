@@ -72,7 +72,6 @@ using cudaFunction_t = hipFunction_t;
 // Device attributes
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
-#define cudaMemset2DAsync hipMemset2DAsync
 #define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
 #define cudaStreamCaptureMode hipStreamCaptureMode
 #define cudaEventRecordExternal hipEventRecordExternal
@@ -221,6 +220,18 @@ inline cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, 
             return hipMemcpy2DAsync(d, dp, sp, spp, w, h, kind, s);
         },
         [&](char* d, const char* sp, size_t w) { return hipMemcpyAsync(d, sp, w, kind, s); });
+}
+// hipMemset2DAsync refuses some shapes with hipErrorInvalidValue that CUDA takes (seen: the K/V zeroing of a
+// shared range's tenant at a 32K context, a 2 KB row every 40 KB), as hipMemcpy2DAsync does: split the rows the same
+// way, down to plain memsets
+inline cudaError_t cudaMemset2DAsync(void* dst, size_t pitch, int value, size_t width, size_t height, cudaStream_t s = nullptr) {
+    const hipError_t e = hipMemset2DAsync(dst, pitch, value, width, height, s);
+    if (e != hipErrorInvalidValue || !dst || width > pitch) return e;
+    (void) hipGetLastError();
+    return basalt_copy2d_split(
+        static_cast<char*>(dst), pitch, static_cast<const char*>(nullptr), 0, width, height,
+        [&](char* d, size_t dp, const char*, size_t, size_t w, size_t h) { return hipMemset2DAsync(d, dp, value, w, h, s); },
+        [&](char* d, const char*, size_t w) { return hipMemsetAsync(d, value, w, s); });
 }
 inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
     const hipError_t e = hipGraphLaunch(exec, s);
