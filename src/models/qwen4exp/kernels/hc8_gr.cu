@@ -31,17 +31,20 @@ constexpr int DOWN_ROWS = 4;      // rows per cluster (even)
 constexpr int DOWN_THREADS = 256;   // two halves of one stream's columns
 constexpr int UP_THREADS = 256;
 
-struct Hc8Gr {
-    const float* R[MT];
-    float* R_out[MT];
-    const float* bo[MT];
-    const float* inj_prev[MT];
-    float* lo[MT];
-    float* rs[MT];
-    float* inj_out[MT];
-    float* mixed[MT];
-    float* part[MT];   // the HIP split read's partials (hc8_down3 / hc8_up5), or null
-    void* xq[MT];      // the HIP split read's q8_1 rows of mixed (n / 32 blocks a token), or null
+// C: the per-token arrays' capacity.  The kernel arguments are copied into every graph launch, so a narrow window's
+// launches take the 4-token form (about 600 bytes, not 5 KB).
+template <int C>
+struct Hc8GrC {
+    const float* R[C];
+    float* R_out[C];
+    const float* bo[C];
+    const float* inj_prev[C];
+    float* lo[C];
+    float* rs[C];
+    float* inj_out[C];
+    float* mixed[C];
+    float* part[C];   // the HIP split read's partials (hc8_down3 / hc8_up5), or null
+    void* xq[C];      // the HIP split read's q8_1 rows of mixed (n / 32 blocks a token), or null
     const float* w_norm;
     const int8_t* qd;
     const uint16_t* sd;
@@ -55,6 +58,22 @@ struct Hc8Gr {
     bool apply;
     float eps;
 };
+using Hc8Gr = Hc8GrC<MT>;
+#if defined(BASALT_HIP)
+constexpr int kHc8Narrow = 4;
+using Hc8GrN = Hc8GrC<kHc8Narrow>;
+Hc8GrN hc8_narrow(const Hc8Gr& p) {   // the first kHc8Narrow tokens' pointers and every scalar
+    Hc8GrN q{};
+    for (int t = 0; t < kHc8Narrow; ++t) {
+        q.R[t] = p.R[t]; q.R_out[t] = p.R_out[t]; q.bo[t] = p.bo[t]; q.inj_prev[t] = p.inj_prev[t]; q.lo[t] = p.lo[t];
+        q.rs[t] = p.rs[t]; q.inj_out[t] = p.inj_out[t]; q.mixed[t] = p.mixed[t]; q.part[t] = p.part[t]; q.xq[t] = p.xq[t];
+    }
+    q.w_norm = p.w_norm; q.qd = p.qd; q.sd = p.sd; q.qu = p.qu; q.su = p.su; q.qi = p.qi; q.si = p.si;
+    q.sd_row = p.sd_row; q.su_row = p.su_row; q.si_row = p.si_row;
+    q.T = p.T; q.n = p.n; q.hc = p.hc; q.lr = p.lr; q.ninj = p.ninj; q.t_base = p.t_base; q.apply = p.apply; q.eps = p.eps;
+    return q;
+}
+#endif
 
 struct Hc8Q81 { half2 ds; int8_t qs[32]; };   // block_q8_1
 thread_local bool t_hc8_wrote_xq = false;
@@ -62,7 +81,8 @@ __device__ __forceinline__ float s8(uint32_t w, int j) { return (float) (int) (i
 __device__ __forceinline__ float f16f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 
 // The pending write's weight for stream c of token t: R' = R + bo * w.
-__device__ __forceinline__ float pend_w(const Hc8Gr& p, int t, int c) {
+template <class P>
+__device__ __forceinline__ float pend_w(const P& p, int t, int c) {
     return 2.0f / (1.0f + expf(-p.inj_prev[t][c] / (float) p.hc));
 }
 
@@ -364,8 +384,8 @@ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT
 // go in tiles of 4 tokens, so every token's values are the same operations whatever the window's width.
 // down3: block (c, grp) takes stream c's columns of RB rows; writes the unscaled dots part[c*nrows + k] and (grp 0)
 // the stream's sum of squares part[hc*nrows + c].  128 threads, a thread 16-column chunks.
-template <int TT, int RB>
-__global__ void __launch_bounds__(128) hc8_down3_kernel(Hc8Gr p) {
+template <int TT, int RB, class P>
+__global__ void __launch_bounds__(128) hc8_down3_kernel(P p) {
     float* const* part = p.part;
     constexpr int NT = 128, NW = NT / 32;
     const int D = p.n * p.hc, nrows = p.lr + p.ninj, cps = p.n / 16;
@@ -452,8 +472,8 @@ __global__ void __launch_bounds__(128) hc8_down3_kernel(Hc8Gr p) {
 // injection finished from the partials (block 0 writes them out), the streams summed by shuffles, and with p.xq each
 // token's 32 mixed values quantized to its q8_1 block as native_quantize_q8_1 does (one warp, lane = column).
 constexpr int UP5_DB = 32, UP5_LPR = 2, UP5_THREADS = UP5_DB * MAX_HC * UP5_LPR;
-template <int TT>
-__global__ void __launch_bounds__(UP5_THREADS) hc8_up5_kernel(Hc8Gr p) {
+template <int TT, class P>
+__global__ void __launch_bounds__(UP5_THREADS) hc8_up5_kernel(P p) {
     float* const* part = p.part;
     constexpr int DB = UP5_DB, LPR = UP5_LPR, NT = UP5_THREADS, MAXK = (MAX_LR / 16 + LPR - 1) / LPR;
     constexpr int PMAX = MAX_HC * (MAX_LR + MAX_HC) + MAX_HC, EPT = (TT * DB * MAX_HC + NT - 1) / NT;
@@ -650,20 +670,25 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         constexpr int ST = 4, RB = 4;
         const unsigned groups = (unsigned) ((p.lr + p.ninj + RB - 1) / RB), ucols = (unsigned) ((p.n + UP5_DB - 1) / UP5_DB);
         t_hc8_wrote_xq = want_xq;
-        const int sfull = n_tok / ST, srest = n_tok % ST;
-        if (sfull > 0) {
-            p.t_base = 0;
-            hc8_down3_kernel<ST, RB><<<dim3((unsigned) p.hc, groups, (unsigned) sfull), 128, 0, st>>>(p);
-            hc8_up5_kernel<ST><<<dim3(ucols, 1, (unsigned) sfull), UP5_THREADS, 0, st>>>(p);
-        }
-        p.t_base = sfull * ST;
-        const dim3 dg((unsigned) p.hc, groups), ug(ucols);
-        switch (srest) {
-            case 0: break;
-            case 1: hc8_down3_kernel<1, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<1><<<ug, UP5_THREADS, 0, st>>>(p); break;
-            case 2: hc8_down3_kernel<2, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<2><<<ug, UP5_THREADS, 0, st>>>(p); break;
-            default: hc8_down3_kernel<3, RB><<<dg, 128, 0, st>>>(p); hc8_up5_kernel<3><<<ug, UP5_THREADS, 0, st>>>(p); break;
-        }
+        auto launch = [&](const auto& q) {
+            const int sfull = n_tok / ST, srest = n_tok % ST;
+            auto qq = q;
+            if (sfull > 0) {
+                qq.t_base = 0;
+                hc8_down3_kernel<ST, RB><<<dim3((unsigned) qq.hc, groups, (unsigned) sfull), 128, 0, st>>>(qq);
+                hc8_up5_kernel<ST><<<dim3(ucols, 1, (unsigned) sfull), UP5_THREADS, 0, st>>>(qq);
+            }
+            qq.t_base = sfull * ST;
+            const dim3 dg((unsigned) qq.hc, groups), ug(ucols);
+            switch (srest) {
+                case 0: break;
+                case 1: hc8_down3_kernel<1, RB><<<dg, 128, 0, st>>>(qq); hc8_up5_kernel<1><<<ug, UP5_THREADS, 0, st>>>(qq); break;
+                case 2: hc8_down3_kernel<2, RB><<<dg, 128, 0, st>>>(qq); hc8_up5_kernel<2><<<ug, UP5_THREADS, 0, st>>>(qq); break;
+                default: hc8_down3_kernel<3, RB><<<dg, 128, 0, st>>>(qq); hc8_up5_kernel<3><<<ug, UP5_THREADS, 0, st>>>(qq); break;
+            }
+        };
+        if (n_tok <= kHc8Narrow) launch(hc8_narrow(p));
+        else launch(p);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
             basalt::log::error("basalt", "hc8_gr_read (split): %s", cudaGetErrorString(e));

@@ -209,6 +209,8 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         solo_prof_n_ = 0;
         const std::string pr = ver.profile_report();
         if (!pr.empty()) basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
+        const std::string er = basalt::core::decode_events().report();   // --exp host_ev=1: the GPU's idle between windows
+        if (!er.empty()) basalt::log::raw("%s\n", er.c_str());
     }
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;

@@ -128,7 +128,17 @@ std::string DecodeEvents::report() {
     auto el = [&](cudaEvent_t a, cudaEvent_t b) { float ms = 0; cudaEventElapsedTime(&ms, a, b); return (double) ms; };
     for (size_t w = 1; w + 1 <= window; ++w) {
         bool all = ok(w + 1, kVerifyPre) && ok(w + 1, kRunEntry);
+        const bool vv = all && ok(w, kVerifyPre) && ok(w, kVerifyPost);
         for (int k = 0; k < kRunEntry; ++k) all = all && ok(w, k);
+        if (!all && vv) {   // no commit or draft events (a solo window): the window and its idle after the graph
+            v[0].push_back(el(at(w, kVerifyPre), at(w, kVerifyPost)));
+            v[6].push_back(el(at(w, kVerifyPre), at(w + 1, kVerifyPre)));
+            v[5].push_back(v[6].back() - v[0].back());
+            idle.emplace_back(v[5].back(), tags[w]);
+            idle_w.push_back(w);
+            v[7].push_back(el(at(w + 1, kRunEntry), at(w + 1, kVerifyPre)));
+            continue;
+        }
         if (!all) continue;
         v[0].push_back(el(at(w, kVerifyPre), at(w, kVerifyPost)));
         v[1].push_back(el(at(w, kVerifyPost), at(w, kCommitPre)));
