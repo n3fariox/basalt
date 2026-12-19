@@ -617,11 +617,11 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         if (basalt::core::session_kv_grow_bytes(s, cells) == 0) break;
         add = fresh(cells);
         const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
-        auto fail_room = [&] {
+        auto fail_room = [&](const char* why) {
             const int64_t left_now = std::max<int64_t>(0, room);
             kv_short = true;
             e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use" + card + " (" +
-                std::to_string(left_now >> 20) + " MiB left above the reserve and the window graphs' room)";
+                std::to_string(left_now >> 20) + " MiB left above the reserve and the window graphs' room; " + why + ")";
             return false;
         };
         if (add <= std::max<int64_t>(0, room) && !driver_oom) {
@@ -642,7 +642,8 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
             driver_oom = true;
             room = std::min<int64_t>(room, 0);
         }
-        if (!shrink || !xc.segmented() || shrink_pass >= 16) return fail_room();
+        if (!shrink || !xc.segmented() || shrink_pass >= 16)
+            return fail_room(!shrink ? "no shrink asked" : !xc.segmented() ? "the cache cannot shrink" : "16 shrink passes");
         // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
         if (!drained) {
             if (!kv_drain(e)) return false;
@@ -705,10 +706,10 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         // when the cache's floor allows it.  A refused shrink stays refused: the recheck decides, as before.
         const int64_t cand = xc.seg_start_below(cache_before);
         if (cand >= 0 && keep > cand && xc.slots_after_shrink(cand) >= floor) keep = cand;
-        if (keep >= cache_before) return fail_room();
+        if (keep >= cache_before) return fail_room("the shrink would keep the whole cache");
         if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xc.shrink(keep, e)) return false;
-        if (xc.mapped_bytes() >= cache_before) return fail_room();
+        if (xc.mapped_bytes() >= cache_before) return fail_room("the shrink freed nothing");
         const int64_t live = xc.slots();
         std::vector<int32_t> off;
         for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
@@ -726,11 +727,16 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         // swap in for less-routed ones
         if (sd.idx == 0 && !peer_take(off, e)) return false;
         driver_oom = false;
-        room = read_kv_vram_room(sd.idx, reserve_b);
+        // the room is at least what it was plus what the cache gave back: HIP under Windows reports unmapped memory
+        // free only later, and read alone, each pass shrank the cache again for room it had already made (a 48 MiB grow
+        // refused after 16 passes; a read's 110 MiB took 283 slots)
+        const int64_t freed = cache_before - (int64_t) xc.mapped_bytes();
+        const int64_t made = room + freed;   // signed: a shortfall below the reserve is paid first
+        room = std::max<int64_t>(read_kv_vram_room(sd.idx, reserve_b), made);
         // On paged drivers, allow a brief settle read if telemetry still appears short right after unmapping.
         if (add > std::max<int64_t>(0, room) && basalt::platform::gpu_memory_pages()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            room = read_kv_vram_room(sd.idx, reserve_b);
+            room = std::max<int64_t>(read_kv_vram_room(sd.idx, reserve_b), made);
         }
     }
     const int64_t mapped_delta = (int64_t) (basalt::core::session_kv_mapped_bytes(s) - kv_before);
