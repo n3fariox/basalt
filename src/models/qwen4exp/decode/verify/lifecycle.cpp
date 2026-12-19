@@ -102,6 +102,10 @@ bool route_tally_read(int64_t n, std::vector<uint32_t>& out) {
 
 
 Verifier::~Verifier() {
+    {
+        std::string lerr;
+        (void) launch_join(lerr);
+    }
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     for (auto& slot : g_live) {

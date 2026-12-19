@@ -36,6 +36,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/core/job_runner.hpp"
 
 #include <array>
 #include <atomic>
@@ -775,6 +776,13 @@ private:
     std::function<void()> post_launch_;
     std::function<void()> served_hook_;
     std::function<void()> taps_hook_;   ///< set_taps_hook
+    // The window's launch beside the host's first rings (a HIP graph launch holds its thread ~1.7 ms, past the GPU's
+    // first doorbell): run_begin queues it here, run_serve joins it.  launch_issued_: the graph is on the stream.
+    JobRunner launcher_;
+    std::atomic<bool> launch_issued_{false};
+    bool launch_bg_ = false;      ///< this window's launch is on launcher_
+    std::string launch_err_;      ///< its error (read after the join)
+    bool launch_join(std::string& err);
     cudaEvent_t df_taps_ev_ = nullptr;  ///< df_taps_event
     cudaEvent_t fence_ev_ = nullptr;      // dm_fence
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue

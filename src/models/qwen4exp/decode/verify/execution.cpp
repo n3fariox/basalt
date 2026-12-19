@@ -103,6 +103,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    {   // a window that ended before its rings were served (an error path) still has its launch to finish
+        std::string lerr;
+        (void) launch_join(lerr);
+    }
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
@@ -170,17 +174,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
-    in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
-    if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
-    ms_launch += ms_since(tl);
-    if (le != cudaSuccess) {
-        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
-        err = std::string("verify: launch: ") + cudaGetErrorString(le);
-        return false;
-    }
-    lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
-    // a sampled or penalized request's head sampling queued behind the window now, not after a sync
+    // the flags of the launch below, read by run_end and the sampler: known before the launch
     const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
     const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
     const bool biased = sampling_.logit_bias != nullptr;
@@ -192,26 +186,51 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
-    if (early_sample) {
-        SamplerParams sp = sampling_;
-        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
-        sp.counter = (uint64_t) pos0;
-        if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
-            release_gpu_waits(5000);
-            (void) peer_released();
+    // the graph, then what queues behind it on the stream (the head's sampling, the hooks), in this order
+    auto launch = [this, T, tl, sampled, probe, early_sample, pos0](std::string& lerr) {
+        const OnDevice on(device_);
+        DecodeEvents& dv = decode_events();
+        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+        launch_issued_.store(true, std::memory_order_release);
+        in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
+        if (next_ == nullptr) dv.record(DecodeEvents::kVerifyPost, cs_);
+        ms_launch += ms_since(tl);
+        if (le != cudaSuccess) {
+            lerr = std::string("verify: launch: ") + cudaGetErrorString(le);
             return false;
         }
-        sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
-                            probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+        lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
+        if (early_sample) {   // a sampled or penalized request's head sampling queued behind the window now
+            SamplerParams sp = sampling_;
+            if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
+            sp.counter = (uint64_t) pos0;
+            if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
+            if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, lerr))
+                return false;
+            sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
+                                probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+        }
+        (void) cudaStreamQuery(cs_);
+        if (taps_hook_) {
+            const std::function<void()> f = std::move(taps_hook_);
+            taps_hook_ = nullptr;
+            if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
+        }
+        if (auto f = take_post_launch()) f();
+        return true;
+    };
+    static const bool bg_on = basalt::core::exp_flag("launch_bg", 1) != 0;
+    launch_issued_.store(false, std::memory_order_relaxed);
+    launch_bg_ = bg_on && !ar_on();   // the host serves rings while the launch runs; the zero-doorbell graph has none
+    if (launch_bg_) {
+        launch_err_.clear();
+        launcher_.run([this, launch] {
+            if (!launch(launch_err_) && launch_err_.empty()) launch_err_ = "verify: launch failed";
+        });
+    } else if (!launch(err)) {
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+        return false;
     }
-    (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
-        const std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
-    }
-    if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
     fl_.pos0 = pos0;
@@ -257,9 +276,29 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
 bool Verifier::run_serve(PoolMultiFn pool, void* user, std::string& err) {
     for (;;) {
         const int r = serve_poll(pool, user, err);
-        if (r != 0) return r > 0;
+        if (r != 0) {
+            std::string lerr;
+            const bool launched = launch_join(lerr);
+            if (r > 0 && !launched) {
+                err = lerr;
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
+            return r > 0;
+        }
         basalt::platform::cpu_relax();
     }
+}
+
+// The launch run_begin queued on the launcher: done, and whether it went well.
+bool Verifier::launch_join(std::string& err) {
+    if (!launch_bg_) return true;
+    launcher_.join();
+    launch_bg_ = false;
+    if (launch_err_.empty()) return true;
+    err = launch_err_;
+    return false;
 }
 
 int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
@@ -286,6 +325,14 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         }
         if (*seq < want) {
             if ((++fl_.spins & 1023u) != 0) return 0;
+            if (launch_bg_ && !launch_issued_.load(std::memory_order_acquire)) return 0;   // not on the stream yet
+            if (launch_bg_ && launcher_.finished() && !launch_err_.empty()) {
+                err = launch_err_;
+                launch_join(err);
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return -1;
+            }
             const auto now = Clock::now();
             if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
