@@ -30,6 +30,16 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                               int64_t upto, bool include_index, std::string& error);
+// While one is open, the device scratch the strided page copies stage through is kept between saves and restores;
+// the outermost one frees it (it is VRAM the KV pool's budget does not count).  Open one around a slot's save or
+// restore of several layers so they share one buffer.
+class ConversationScratchScope {
+public:
+    ConversationScratchScope();
+    ~ConversationScratchScope();
+    ConversationScratchScope(const ConversationScratchScope&) = delete;
+    ConversationScratchScope& operator=(const ConversationScratchScope&) = delete;
+};
 // The same with the payload's sizes (k, v, k scales, v scales, pooled rows) given apart: an image whose K/V was left
 // where a disk read found it carries the shapes only.
 bool conversation_kv_validate(const ConversationKv& image, const std::array<uint64_t, 5>& payload,

@@ -359,6 +359,7 @@ size_t Engine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments,
 bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
                                basalt::core::ConversationSegmentPool* pool,
                                basalt::core::ConversationKvReuse* reuse, size_t* reused_bytes) {
+    const basalt::core::ConversationScratchScope scratch_scope;   // one staging buffer for every layer
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("saving cells", e))
         return false;
@@ -400,6 +401,7 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
 }
 
 bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
+    const basalt::core::ConversationScratchScope scratch_scope;   // one staging buffer for every layer
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_running_state: an open commit writes the indexer's rows
     size_t layers = 0;
@@ -488,6 +490,7 @@ bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSo
 // As slot_restore_cells, each layer's bytes copied in as the read delivers them.
 bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
                                         basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e) {
+    const basalt::core::ConversationScratchScope scratch_scope;   // one staging buffer for every layer
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_restore_cells
     basalt::core::SessionState& u = slot_state(b);

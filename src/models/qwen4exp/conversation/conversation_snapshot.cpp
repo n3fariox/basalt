@@ -154,9 +154,11 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
 // A device buffer the strided pages are gathered into (or scattered from) for one contiguous host copy: a 2-D copy
 // between the card and pageable RAM ran at ~0.17 GB/s on HIP under Windows (2 KB rows: 6 MB in 36 ms, a 12K-token
 // conversation's parking ~0.75 s); a 2-D copy on the card and a plain one across move the same bytes in ~1 ms.  One
-// per device, grown as needed and kept; the lock covers its use.
+// per device, grown as needed and kept while a ConversationScratchScope is open (the VRAM budget does not count it:
+// kept for good, it left a later conversation's KV growth short); the lock covers its use.
 struct Scratch {
     std::mutex mu;
+    int depth = 0;   // open scopes
     void* p[64] = {};
     size_t n[64] = {};
 };
@@ -177,6 +179,19 @@ void* scratch_buffer(size_t n) {   // under scratch().mu
     s.n[dev] = want;
     return s.p[dev];
 }
+void scratch_free() {   // under scratch().mu
+    Scratch& s = scratch();
+    int was = 0;
+    const bool known = cudaGetDevice(&was) == cudaSuccess;
+    for (int d = 0; d < 64; ++d) {
+        if (!s.p[d]) continue;
+        if (cudaSetDevice(d) == cudaSuccess) (void) cudaFree(s.p[d]);
+        s.p[d] = nullptr;
+        s.n[d] = 0;
+    }
+    if (known) (void) cudaSetDevice(was);
+    (void) cudaGetLastError();
+}
 
 bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at, std::string& error) {
     if (!n) return true;
@@ -190,12 +205,11 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
     if (!image_dev && n >= ((size_t) 64 << 10)) {
         std::lock_guard<std::mutex> lk(scratch().mu);
         if (void* sb = scratch_buffer(n)) {
-            if (to_dev) {
-                if (!transfer(sb, image, n, error)) return false;
-                return paged_transfer(true, dev, page, stride, sb, n, at, error);
-            }
-            if (!paged_transfer(false, dev, page, stride, sb, n, at, error)) return false;
-            return transfer(image, sb, n, error);
+            bool ok = false;
+            if (to_dev) ok = transfer(sb, image, n, error) && paged_transfer(true, dev, page, stride, sb, n, at, error);
+            else ok = paged_transfer(false, dev, page, stride, sb, n, at, error) && transfer(image, sb, n, error);
+            if (scratch().depth == 0) scratch_free();   // no scope keeps it for the next call
+            return ok;
         }
     }
     const auto copy2d = [&](size_t first, size_t offset, size_t width, size_t height, size_t done) {
@@ -236,9 +250,20 @@ void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size
 }
 } // namespace
 
+ConversationScratchScope::ConversationScratchScope() {
+    std::lock_guard<std::mutex> lk(scratch().mu);
+    ++scratch().depth;
+}
+
+ConversationScratchScope::~ConversationScratchScope() {
+    std::lock_guard<std::mutex> lk(scratch().mu);
+    if (--scratch().depth == 0) scratch_free();
+}
+
 static bool capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, size_t& bytes, std::string& error, size_t* full_segments,
                           bool compact_growth = false, std::vector<size_t>* segments = nullptr) {
+    const ConversationScratchScope scratch_scope;
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
@@ -277,6 +302,7 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
                           int64_t unchanged_tokens, size_t* reused_bytes, ConversationSegmentPool* pool, bool compact_growth) {
+    const ConversationScratchScope scratch_scope;
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
@@ -411,6 +437,7 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
+    const ConversationScratchScope scratch_scope;
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
@@ -428,6 +455,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 
 bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<ConversationKvTarget>& targets,
                              const ModelGeometry& g, int64_t upto, std::string& error) {
+    const ConversationScratchScope scratch_scope;
     const size_t n = targets.size();
     if (kv.layers() != n) { error = "conversation snapshot: invalid K/V layer count"; return false; }
     std::vector<std::array<void*, 5>> dst(n);
@@ -508,6 +536,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
+    const ConversationScratchScope scratch_scope;
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
