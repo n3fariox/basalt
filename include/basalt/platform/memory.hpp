@@ -542,6 +542,14 @@ inline uint64_t capped_commit_available(uint64_t avail_phys, uint64_t avail_comm
     return available == 0 ? 1 : available;
 }
 
+/// How far Windows can still grow one page file, in bytes: the free commit charge it reports counts only the file's
+/// present size, and it extends the file when an allocation needs more. `entry` is a line of the PagingFiles registry
+/// value: "<path>" or "<path> 0 0" for a file Windows sizes itself (up to three times the RAM, at least 4 GiB, at most an
+/// eighth of the volume), "<path> <min> <max>" in MiB for a fixed range. `current` is the file's size now. The last
+/// 10 GiB of the volume are never counted on.
+uint64_t page_file_growth(std::string_view entry, uint64_t current, uint64_t total_ram, uint64_t volume_bytes,
+                          uint64_t volume_free);
+
 /// The reading of an OS with a commit limit: `avail_phys` bytes of free RAM, `avail_commit` of free commit charge.
 inline HostMemory commit_limited_memory(uint64_t avail_phys, uint64_t avail_commit) {
     HostMemory m;

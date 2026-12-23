@@ -12,14 +12,62 @@ uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
 }
 }  // namespace
 
+uint64_t page_file_growth(std::string_view entry, uint64_t current, uint64_t total_ram, uint64_t volume_bytes,
+                          uint64_t volume_free) {
+    constexpr uint64_t kGiB = 1ull << 30, kKeepFree = 10 * kGiB;
+    // The two sizes end the line; a path may hold spaces.
+    uint64_t sizes[2] = {0, 0};
+    std::string_view rest = entry;
+    int found = 0;
+    for (; found < 2; ++found) {
+        const size_t space = rest.find_last_of(' ');
+        if (space == std::string_view::npos || space + 1 == rest.size()) break;
+        const std::string_view word = rest.substr(space + 1);
+        if (word.size() > 9 || word.find_first_not_of("0123456789") != std::string_view::npos) break;
+        for (const char c : word) sizes[1 - found] = sizes[1 - found] * 10 + (uint64_t) (c - '0');
+        rest = rest.substr(0, space);
+    }
+    const uint64_t fixed_max = found == 2 ? sizes[1] << 20 : 0;
+    const uint64_t most = fixed_max > 0 ? fixed_max : std::min(std::max(3 * total_ram, 4 * kGiB), volume_bytes / 8);
+    return std::min(most - std::min(most, current), volume_free - std::min(volume_free, kKeepFree));
+}
+
 #if defined(_WIN32)
 namespace {
+// The PagingFiles line when there is one page file (the usual setup), its "?:" resolved to the Windows drive; empty with
+// none or several, whose present sizes the commit limit does not tell apart: no growth is counted on then.
+const std::string& page_file_entry() {
+    static const std::string entry = [] {
+        char text[1024] = {};
+        DWORD bytes = sizeof text - 2;
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",
+                         "PagingFiles", RRF_RT_REG_MULTI_SZ, nullptr, text, &bytes) != ERROR_SUCCESS)
+            return std::string();
+        std::string line = text;
+        if (line.size() < 3 || line[1] != ':' || text[line.size() + 1] != '\0') return std::string();
+        char windows[MAX_PATH] = {};
+        if (line[0] == '?') {
+            if (GetSystemWindowsDirectoryA(windows, MAX_PATH) == 0) return std::string();
+            line[0] = windows[0];
+        }
+        return line;
+    }();
+    return entry;
+}
+
 // The OS's own reading, before a container limit lowers it (available_memory). A failed query returns zeros.
 HostMemory os_memory() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) return {};
-    return commit_limited_memory((uint64_t) ms.ullAvailPhys, (uint64_t) ms.ullAvailPageFile);
+    uint64_t commit = (uint64_t) ms.ullAvailPageFile;
+    const std::string& entry = page_file_entry();
+    ULARGE_INTEGER free{}, total{};
+    if (!entry.empty() && GetDiskFreeSpaceExA(entry.substr(0, 3).c_str(), nullptr, &total, &free)) {
+        const uint64_t ram = (uint64_t) ms.ullTotalPhys, limit = (uint64_t) ms.ullTotalPageFile;
+        commit += page_file_growth(entry, limit - std::min(limit, ram), ram, total.QuadPart, free.QuadPart);
+    }
+    return commit_limited_memory((uint64_t) ms.ullAvailPhys, commit);
 }
 uint64_t os_available_memory() { return os_memory().available; }
 uint64_t os_pinnable_memory() { return os_available_memory(); }

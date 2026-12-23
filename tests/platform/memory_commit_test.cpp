@@ -96,6 +96,23 @@ void discrete_card() {
     check("... and critical under the hard floor", guard_level(critical, 0) == RamLevel::Critical);
 }
 
+// Windows extends a page file on demand, so the free commit it reports is not the limit.
+void growing_page_file() {
+    const uint64_t ram = gib(48.0), volume = gib(2000.0), room = gib(185.0);
+    check("a file Windows sizes itself grows to three times the RAM",
+          page_file_growth("?:\\pagefile.sys", gib(7.0), ram, volume, room) == gib(137.0) &&
+              page_file_growth("C:\\pagefile.sys 0 0", gib(7.0), ram, volume, room) == gib(137.0));
+    check("... at most an eighth of the volume",
+          page_file_growth("C:\\pagefile.sys", gib(7.0), ram, gib(400.0), room) == gib(43.0));
+    check("... and leaves 10 GiB of the volume free",
+          page_file_growth("C:\\pagefile.sys", gib(7.0), ram, volume, gib(12.0)) == gib(2.0) &&
+              page_file_growth("C:\\pagefile.sys", gib(7.0), ram, volume, gib(9.0)) == 0);
+    check("a fixed range grows to its maximum",
+          page_file_growth("C:\\pagefile.sys 4096 8192", gib(4.0), ram, volume, room) == gib(4.0) &&
+              page_file_growth("C:\\pagefile.sys 8192 8192", gib(8.0), ram, volume, room) == 0);
+    check("a path with spaces", page_file_growth("D:\\my swap\\p.sys 1024 2048", gib(1.0), ram, volume, room) == gib(1.0));
+}
+
 void reserve_floor() {
     check("the load keeps 1 GiB free at the default reserve and above",
           load_ram_floor(kDefaultRamReserveBytes) == kRamHardFloor && load_ram_floor(gib(24.0)) == kRamHardFloor);
@@ -150,6 +167,7 @@ int commit_cases() {
     carveout_load();
     exhaustion();
     discrete_card();
+    growing_page_file();
     reserve_floor();
     no_commit_limit();
 #if !defined(_WIN32)
