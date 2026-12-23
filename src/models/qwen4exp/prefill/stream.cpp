@@ -35,6 +35,54 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
     return true;
 }
 
+namespace {
+bool checked(cudaError_t status, const char* operation, std::string& error) {
+    if (status == cudaSuccess) return true;
+    error = std::string("prefill: expert ") + operation + ": " + cudaGetErrorString(status);
+    return false;
+}
+}  // namespace
+
+bool Prefill::Run::Chunk::wait_copy(int sl, cudaStream_t stream) {
+    return checked(cudaStreamWaitEvent(stream, m.copied[m.copied_of[sl]], 0), "copy wait", err);
+}
+
+bool Prefill::Run::Chunk::record_used(int sl, cudaStream_t stream) {
+    return checked(cudaEventRecord(m.used[sl], stream), "slot release", err);
+}
+
+// One event after the last of `n` copies: they land in order, so it covers each of their slots (copied_of).
+bool Prefill::Run::Chunk::record_copied(const int* sl, int n, std::string& error) {
+    const int tail = sl[n - 1];
+    if (!checked(cudaEventRecord(m.copied[tail], m.copy), "copy event", error)) return false;
+    for (int i = 0; i < n; ++i) m.copied_of[sl[i]] = tail;
+    return true;
+}
+
+bool Prefill::Run::Chunk::stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error, int* last_used,
+                                bool record) {
+    if (m.stage_live[sl] && (last_used == nullptr || *last_used != m.used_of[sl])) {
+        if (!checked(cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0), "slot wait", error)) return false;
+        if (last_used != nullptr) *last_used = m.used_of[sl];
+    }
+    if (!skip) {
+        uint8_t* dst = m.stage_dev[sl];
+        if (en.pdev) {
+            if (peer_async) m.peer_stage.copy(dst, en.pdev, bytes, m.copy);
+            else if (!checked(cudaMemcpyPeerAsync(dst, m.device, en.pdev, remote_device, bytes, m.copy),
+                              "peer copy", error)) return false;
+        } else {
+            const uint8_t* src = en.job < 0 ? en.blob : m.stager->wait(en.job);
+            if (!checked(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, m.copy), "upload", error)) return false;
+            if (en.job >= 0 && !checked(m.stager->issued_one(en.job, m.copy), "host buffer release", error)) return false;
+        }
+    }
+    // Even a skipped copy must preserve the ring dependency.
+    if (record && !record_copied(&sl, 1, error)) return false;
+    m.stage_live[sl] = true;
+    return true;
+}
+
 bool Prefill::Run::Chunk::start_stream() {
     // Measured on a Windows 11 WDDM box (RTX 5060 Ti 16 GB on PCIe 3.0, CUDA 13.3): every per-layer
     // host readback of the routing counts costs ~32 ms regardless of the stream it rides on - D2H alone
@@ -67,6 +115,7 @@ bool Prefill::Run::Chunk::start_stream() {
     }
     if (stream_all) {
         seq_start.assign((size_t) g.n_layers + 1, 0);
+        if (m.tp_sync != nullptr) return true;   // tensor mode: every expert half stays in VRAM
         std::vector<Stager::Job> js;
         for (int64_t l = LB; l < LE; ++l) {
             seq_start[(size_t) l] = seq.size();
@@ -114,15 +163,26 @@ bool Prefill::Run::Chunk::start_stream() {
             size_t g0 = 0;   // the open group's first entry
             int last_used = -1;   // the release event the copy stream last waited for
             int64_t n_waits = 0, n_groups = 0, n_skip = 0;
+            std::string issue_error;
+            const auto flush_copy = [&] {
+                const cudaError_t e = cudaStreamQuery(m.copy);
+                if (e == cudaErrorNotReady || checked(e, "stream query", issue_error)) return true;
+                copies.fail(issue_error);
+                return false;
+            };
             const auto close_group = [&](size_t end) {
-                if (end <= g0) return;
+                if (end <= g0) return true;
                 const int tail = (int) ((end - 1) % (size_t) m.ring);
-                cudaEventRecord(m.copied[tail], m.copy);
+                if (!checked(cudaEventRecord(m.copied[tail], m.copy), "copy event", issue_error)) {
+                    copies.fail(issue_error);
+                    return false;
+                }
                 ++n_groups;
                 for (size_t i = g0; i < end; ++i) m.copied_of[i % (size_t) m.ring] = tail;
-                (void) cudaStreamQuery(m.copy);   // the queued copies and their event reach the engine
+                if (!flush_copy()) return false;   // the queued copies and their event reach the engine
                 g0 = end;
-                a_issued.store(end, std::memory_order_release);
+                copies.publish(end);
+                return true;
             };
             // --exp pf_prof=2: the copy engine's span (timed events at the ends), the bytes and the issuer's waits
             static const bool prof = basalt::core::exp_flag("pf_prof", 0) >= 2;
@@ -133,10 +193,10 @@ bool Prefill::Run::Chunk::start_stream() {
                 cudaEventRecord(pe0, m.copy);
             for (size_t idx = 0; idx < seq.size(); ++idx) {
                 if (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
-                    close_group(idx);
+                    if (!close_group(idx)) return;
                     const auto tb = Clock::now();
                     struct Acc { double& ms; Clock::time_point t; ~Acc() { ms += ms_since(t); } } acc{blocked_ms, tb};
-                    (void) cudaStreamQuery(m.copy);
+                    if (!flush_copy()) return;
                     while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                         if (a_stop.load(std::memory_order_acquire)) return;
                         std::this_thread::yield();
@@ -157,35 +217,23 @@ bool Prefill::Run::Chunk::start_stream() {
                 // cross-queue wait costs the copy engine about what a record does - one wait per event, not per slot
                 // (consecutive slots that share used_of were released by the same record)
                 static const bool lean = basalt::core::exp_flag("stream_lean", 1) != 0;
-                if (m.stage_live[sl] && (m.used_of[sl] != last_used || !lean)) {
-                    cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                    last_used = m.used_of[sl];
-                    ++n_waits;
-                }
-                if (!skip) {
-                    if (en.pdev != nullptr) {
-                        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
-                        else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, remote_device, bytes, m.copy);
-                        ++iss_dma;
-                    } else if (en.job < 0) {
-                        cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
-                        ++iss_dma;
-                    } else {
-                        close_group(idx);   // the stager may wait
-                        const uint8_t* hb = m.stager->wait(en.job);
-                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                        m.stager->issued_one(en.job, m.copy);
-                    }
+                if (en.job >= 0 && !close_group(idx)) return;   // the stager may wait
+                if (m.stage_live[sl] && (m.used_of[sl] != last_used || !lean)) ++n_waits;
+                if (!stage(sl, en, bytes, skip, issue_error, lean ? &last_used : nullptr, false)) {
+                    copies.fail(issue_error);
+                    return;
                 }
                 // (a skipped copy keeps its place in the group: the ring dependency stays)
-                m.stage_live[sl] = true;
+                if (!skip && en.job < 0) ++iss_dma;
                 iss_ms += ms_since(th);
                 if (!skip) ++iss_streamed;
                 if (!skip) bytes_all += (double) bytes;
                 else ++n_skip;
-                if (idx + 1 - g0 >= (size_t) kCopyGroup || idx + 1 == seq.size() || en.job >= 0) close_group(idx + 1);
+                if (idx + 1 - g0 >= (size_t) kCopyGroup || idx + 1 == seq.size() || en.job >= 0) {
+                    if (!close_group(idx + 1)) return;
+                }
             }
-            close_group(seq.size());
+            if (!close_group(seq.size())) return;
             if (pe1 != nullptr) {
                 cudaEventRecord(pe1, m.copy);
                 cudaEventSynchronize(pe1);

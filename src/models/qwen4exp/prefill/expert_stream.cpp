@@ -70,52 +70,30 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     const size_t ebytes = (size_t) lay.blob_size(l, e);
-    const auto wait_slot = [&] {
-        if (m.stage_live[sl] && m.used_of[sl] != last_used_wait) {
-            cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-            last_used_wait = m.used_of[sl];
-        }
-    };
-    if (via != nullptr) {
-        wait_slot();
-        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, ebytes, m.copy);
-        else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device, ebytes, m.copy);
-        ++owner.stats_.experts_dma;
-    } else if (pinned) {
-        // DMA straight from the page-locked arena: the copy stream only waits for the slot
-        wait_slot();
-        cudaMemcpyAsync(m.stage_dev[sl], b, ebytes, cudaMemcpyHostToDevice, m.copy);
-        ++owner.stats_.experts_dma;
-    } else {
-        // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
-        const uint8_t* hb = m.stager->wait(job_of[j]);
-        wait_slot();
-        cudaMemcpyAsync(m.stage_dev[sl], hb, ebytes, cudaMemcpyHostToDevice, m.copy);
-        m.stager->issued_one(job_of[j], m.copy);
-    }
+    const int job = via || pinned ? -1 : job_of[j];
+    // one release wait per event and one copy event per group (close_stage_group): each costs link time on HIP
+    if (!experts.chunk.stage(sl, {(int32_t) l, e, b, job, via}, ebytes, false, err, &last_used_wait, false)) return false;
+    if (job < 0) ++owner.stats_.experts_dma;
     if (n_open == 0) open_first = j;
     open_g[n_open++] = sl;
     static const int kGroup = std::max(1, std::min<int>((int) basalt::core::exp_flag("stage_group", 8), STAGE));
-    if (n_open >= kGroup) close_stage_group();
-    m.stage_live[sl] = true;
+    if (n_open >= kGroup && !close_stage_group()) return false;
     stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);
     ++owner.stats_.experts_streamed;
     return true;
 }
 
-void Prefill::Run::Chunk::Experts::Group::close_stage_group() {
-    if (n_open == 0) return;
-    const int tail = open_g[n_open - 1];
-    cudaEventRecord(m.copied[tail], m.copy);
-    for (int i = 0; i < n_open; ++i) m.copied_of[open_g[i]] = tail;
+bool Prefill::Run::Chunk::Experts::Group::close_stage_group() {
+    if (n_open == 0) return true;
+    if (!experts.chunk.record_copied(open_g, n_open, err)) return false;
     n_open = 0;
     (void) cudaStreamQuery(m.copy);   // the queued copies reach the engine
+    return true;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::walk() {
     static const bool nowait = basalt::core::exp_flag("pf_nowait", 0) != 0;   // profiling: compute without the copies' waits
-    if (cpu_maybe) cudaEventRecord(m.cpu_gev[0], m.cs);
     for (int i = 0; i < DQ; ++i) m.dq_of[i] = -1;   // the ring's contents are this layer's
     if (!stream_all) {
         size_t staged = 0;
@@ -135,16 +113,16 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                                     : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 if (!compute(j, bd, -1)) return false;
             } else {
-                if (n_open > 0 && j >= open_first) close_stage_group();   // its copy's event, now
+                if (n_open > 0 && j >= open_first && !close_stage_group()) return false;   // its copy's event, now
                 const int ev = m.copied_of[stage_of[j]];
                 if (!nowait && ev != last_copied_wait) {   // consecutive copies share their group's event
-                    cudaStreamWaitEvent(m.cs, m.copied[ev], 0);
+                    if (!experts.chunk.wait_copy(stage_of[j])) return false;
                     last_copied_wait = ev;
                 }
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }
-        close_stage_group();
+        if (!close_stage_group()) return false;
     } else {
         // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
         // pick only gives its slot back
@@ -152,39 +130,59 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         const size_t kend = seq_start[(size_t) l + 1];
         static const bool lean = basalt::core::exp_flag("stream_lean", 1) != 0;   // 0: one release event per entry
         const bool defer = lean && group_gather && !mx8_l && !fp4_l;   // MMQ groups: skipped entries ride the group's event
-        auto release_to = [&](int32_t e_stop) {
+        // entry k lies a whole ring past the last slot given back: the open group is gathered now, so its slots return
+        const auto free_ring = [&] {
+            if (gg_nslots == 0 || k < a_consumed.load(std::memory_order_relaxed) + (size_t) m.ring) return true;
+            if (!flush()) return false;
+            give_back(consumed);
+            return true;
+        };
+        auto release_to = [&](int32_t e_stop) -> bool {
             if (defer) {
-                const size_t k0 = k;
+                size_t k0 = k;
+                const auto release_run = [&] {   // no open group: one event for the run [k0, k)
+                    if (k == k0) return true;
+                    const int last = (int) ((k - 1) % (size_t) m.ring);
+                    if (!experts.chunk.record_used(last, m.cs)) return false;
+                    for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = last;
+                    give_back(consumed);
+                    k0 = k;
+                    return true;
+                };
                 while (k < kend && seq[k].e < e_stop) {
+                    // the issuer reads used_of for a skipped entry until it publishes its copy, and it publishes nothing
+                    // past the ring before the slots held here go back
+                    if (gg_nslots > 0) {
+                        if (!free_ring()) return false;
+                        if (gg_nslots == 0) k0 = k;
+                    } else if (k >= a_consumed.load(std::memory_order_relaxed) + (size_t) m.ring && !release_run()) {
+                        return false;
+                    }
+                    if (!wait_issued(k)) return false;
                     if (gg_nslots > 0) rel_pend[n_rel_pend++] = (int) (k % (size_t) m.ring);   // the ring bounds them
                     consumed = ++k;
                 }
-                if (k > k0 && gg_nslots == 0) {   // no open group: one event for the run
-                    const int last = (int) ((k - 1) % (size_t) m.ring);
-                    cudaEventRecord(m.used[last], m.cs);
-                    for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = last;
-                    give_back(consumed);
-                }
-                return;
+                if (gg_nslots == 0 && !release_run()) return false;
+                return true;
             }
             while (k < kend && seq[k].e < e_stop) {
-                if (gg_nslots > 0) flush();   // the open group's slots get their event first
+                if (gg_nslots > 0 && !flush()) return false;
+                // The issuer still reads used_of for skipped entries until it publishes their copy.
+                if (!wait_issued(k)) return false;
                 const int sl = (int) (k % (size_t) m.ring);
-                cudaEventRecord(m.used[sl], m.cs);
+                if (!experts.chunk.record_used(sl, m.cs)) return false;
                 m.used_of[sl] = sl;
                 consumed = ++k;
                 give_back(consumed);
             }
+            return true;
         };
         for (size_t j = 0; j < order.size(); ++j) {
             const int32_t e = order[j];
-            release_to(e);
+            if (!release_to(e)) return false;
             if (k < kend && seq[k].e == e) {
                 const int sl = (int) (k % (size_t) m.ring);
-                wait_issued(k);
-                if (!group_gather && !nowait) {
-                    cudaStreamWaitEvent(m.cs, m.copied[m.copied_of[sl]], 0);
-                }
+                if (!free_ring() || !wait_issued(k) || (!group_gather && !nowait && !experts.chunk.wait_copy(sl))) return false;
                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                 consumed = ++k;
                 if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
@@ -198,7 +196,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 if (group_gather && gg_nslots == 0) give_back(consumed);
             }
         }
-        release_to(m.g->n_expert);
+        if (!release_to(m.g->n_expert)) return false;
     }
     return true;
 }

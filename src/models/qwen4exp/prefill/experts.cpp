@@ -37,8 +37,8 @@ bool Prefill::Run::Chunk::Experts::Group::execute() {
     if (!group()) return false;
     pf_mark("experts group", m.cs);
     if (!cpu_start()) return false;
-    prepare_products();
-    if (!peer_experts()) return false;
+    if (!prepare_products()) return false;
+    if (!peer_experts()) return false;   // enqueue the peer's share before the primary's own experts
     if (!start_staging()) return false;
     pf_mark("experts staging", m.cs);
     return walk();

@@ -13,6 +13,7 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/gpu_select.hpp"
+#include "basalt/vision/ffmpeg_api.hpp"
 
 #include <cuda_runtime.h>
 
@@ -95,7 +96,13 @@ MachineReport machine_report() {
         r.cublas_version = std::to_string(lib.major) + "." + std::to_string(lib.minor) + "." + std::to_string(lib.patch);
     }
 #endif
+    {
+        std::string why;
+        const basalt::vision::Ffmpeg* f = basalt::vision::ffmpeg(why);
+        r.findings.push_back(check_video(f != nullptr ? f->version : "", f != nullptr ? f->path : "", why));
+    }
     add_ram(r);
+    if (Finding w = check_wsl(basalt::platform::host_os_name()); !w.text.empty()) r.findings.push_back(w);
     return r;
 }
 

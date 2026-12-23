@@ -21,9 +21,6 @@ constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
 constexpr int ULIMIT = 2048;          // the default cap: a wider union walks mostly masked keys (split-D instead)
 constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
-// the deepest context (cells, the tile's last query's) a tile walks its union at: deeper unions are wide enough that
-// split-D is cheaper per tile, and a call with few union tiles leaves the card idle behind their serial walks
-constexpr int UDEPTH = 32768;
 constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
 
 struct UnionBlock {
@@ -99,11 +96,13 @@ __device__ __forceinline__ void cp4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(saddr(dst)), "l"(src));
 #endif
 }
-__device__ __forceinline__ void cp8_zfill(void* dst, const void* src, bool valid) {
+template <int BYTES>
+__device__ __forceinline__ void cp_zfill(void* dst, const void* src, bool valid) {
 #if defined(BASALT_HIP)
-    basalt_cp_async_zfill<8>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((saddr(dst))))), (src), static_cast<int>((valid ? 8 : 0)));
+    basalt_cp_async_zfill<BYTES>(const_cast<void*>(basalt_lds_ptr(static_cast<unsigned>((saddr(dst))))), (src), static_cast<int>((valid ? BYTES : 0)));
 #else
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(saddr(dst)), "l"(src), "r"(valid ? 8 : 0));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n"
+                 ::"r"(saddr(dst)), "l"(src), "n"(BYTES), "r"(valid ? BYTES : 0));
 #endif
 }
 #if defined(BASALT_HIP)
