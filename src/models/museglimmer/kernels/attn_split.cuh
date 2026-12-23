@@ -24,6 +24,33 @@ struct Split {
     int64_t len;
     int chunks;
 };
+#if defined(BASALT_HIP)
+// hip/attn_decode_wmma.cu: chunks of 128 keys (twice that until 63 of them hold the row's keys) on a fixed grid of
+// positions, so neighbouring rows' chunks hold the same key tiles; a row's first and last chunk may be partial.
+__host__ __device__ __forceinline__ int64_t chunk_len(int64_t n) {
+    int64_t len = 128;
+    while (len * (kMaxChunks - 1) < n) len *= 2;
+    return len;
+}
+inline int64_t chunk_bound(int64_t n) {
+    const int64_t b = (n + 127) / 128 + 1;
+    return b < kMaxChunks ? b : kMaxChunks;
+}
+__device__ __forceinline__ Split split_of(int pos, int window) {
+    Split s;
+    s.lo = window > 0 && pos - window + 1 > 0 ? pos - window + 1 : 0;
+    s.n = pos - s.lo + 1;
+    s.len = chunk_len(s.n);
+    s.chunks = (int) (pos / s.len - s.lo / s.len) + 1;
+    return s;
+}
+// the keys [lo, hi] of chunk ch (< s.chunks) of the row at `pos`
+__device__ __forceinline__ void chunk_keys(const Split& s, int pos, int ch, int& lo, int& hi) {
+    const int64_t at = (s.lo / s.len + ch) * s.len;
+    lo = (int) (at > s.lo ? at : s.lo);
+    hi = (int) (at + s.len - 1 < pos ? at + s.len - 1 : pos);
+}
+#else
 __host__ __device__ __forceinline__ int64_t chunk_len(int64_t n) {
     const int64_t len = (n + kMaxChunks - 1) / kMaxChunks;
     return len < kMinChunk ? kMinChunk : (len + 31) / 32 * 32;
@@ -41,6 +68,7 @@ __device__ __forceinline__ Split split_of(int pos, int window) {
     s.chunks = (int) ((s.n + s.len - 1) / s.len);
     return s;
 }
+#endif
 
 // The chunks of every row (`a.max_keys` bounds the grid) into a.scratch, on the tensor cores (attn_mma.cu).
 void attn_chunks(const Attn& a, int rows, cudaStream_t st);

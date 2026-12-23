@@ -171,6 +171,88 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
 
+// A tree window (kernels.hpp kTreeSlots): 16 nodes over a common past, node t's key and value in the cell of w0 + t. Each
+// row must have the bits of a lone row whose cache holds the row's ancestors at their own positions.
+void run_tree(const char* name, int window, int64_t cap, int64_t w0, mg::KvType type) {
+    constexpr int H = 32, KV = 2, HD = mg::kHeadDim, N = 16;
+    std::mt19937 rng(91 + (unsigned) w0 + (unsigned) window);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int64_t cb = mg::kv_cell_bytes(type, KV, HD);
+    std::vector<float> q((size_t) N * H * HD), gate(q.size());
+    for (float& x : q) x = nd(rng) * 0.2f;
+    for (float& x : gate) x = nd(rng);
+    const auto cache = [&] {   // every cell its own values
+        std::vector<uint8_t> c((size_t) (cap * cb));
+        for (int64_t i = 0; i < cap; ++i)
+            for (int j = 0; j < KV * HD; ++j) {
+                uint8_t* cell = c.data() + i * cb;
+                if (type == mg::KvType::F16) {
+                    const __half v = __float2half_rn(nd(rng));
+                    std::memcpy(cell + j * 2, &v, 2);
+                } else {
+                    const __half sc = __float2half_rn(0.03f);
+                    cell[j] = (uint8_t) (int8_t) std::clamp((int) (nd(rng) * 33.f), -127, 127);
+                    if (j % mg::kKvGroup == 0) std::memcpy(cell + KV * HD + j / mg::kKvGroup * 2, &sc, 2);
+                }
+            }
+        return c;
+    };
+    const std::vector<uint8_t> k0 = cache(), v0 = cache();
+    int par[N] = {-1}, dep[N] = {0};
+    for (int t = 1; t < N; ++t) par[t] = (int) (rng() % (unsigned) t), dep[t] = dep[par[t]] + 1;
+    std::vector<int32_t> tab((size_t) N * mg::kTreeSlots, 0), pos(N);
+    for (int t = 0; t < N; ++t) {
+        pos[(size_t) t] = (int32_t) (w0 + dep[t]);
+        int32_t* row = &tab[(size_t) t * mg::kTreeSlots];
+        row[0] = (int32_t) w0;
+        for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (w0 + u);
+    }
+    float *dq, *dg, *scr;
+    uint8_t *dk, *dv;
+    int32_t *dp, *dt;
+    uint16_t* act;
+    ck(cudaMalloc(&dq, q.size() * 4)), ck(cudaMalloc(&dg, q.size() * 4)), ck(cudaMalloc(&act, q.size() * 2));
+    ck(cudaMalloc(&dk, k0.size())), ck(cudaMalloc(&dv, v0.size()));
+    ck(cudaMalloc(&dp, N * 4)), ck(cudaMalloc(&dt, tab.size() * 4));
+    ck(cudaMalloc(&scr, mg::attn_scratch_floats(N, H, HD) * 4));
+    ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dg, gate.data(), q.size() * 4, cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dp, pos.data(), N * 4, cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dt, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice));
+    const auto call = [&](int r0, int n, const int32_t* tree, std::vector<uint16_t>& out) {
+        mg::Attn a;
+        a.q = dq + (size_t) r0 * H * HD, a.pos = dp + r0, a.gate = dg + (size_t) r0 * H * HD, a.ld_gate = H * HD;
+        a.sh.n_head = H, a.sh.n_kv = KV, a.sh.window = window, a.kv_type = type;
+        a.kv.c[0].k = dk, a.kv.c[0].v = dv, a.kv.c[0].cap = cap;
+        a.max_keys = window ? window : 16384, a.scratch = scr, a.act = act, a.tree = tree;
+        mg::attn_decode(a, n, nullptr);
+        out.resize((size_t) n * H * HD);
+        ck(cudaMemcpy(out.data(), act, out.size() * 2, cudaMemcpyDeviceToHost));
+    };
+    ck(cudaMemcpy(dk, k0.data(), k0.size(), cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dv, v0.data(), v0.size(), cudaMemcpyHostToDevice));
+    std::vector<uint16_t> tree, plain, one;
+    call(0, N, dt, tree);
+    call(0, N, nullptr, plain);   // the table must matter
+    int bad = 0;
+    for (int t = 0; t < N; ++t) {
+        std::vector<uint8_t> k = k0, v = v0;
+        for (int u = t; u >= 0; u = par[u]) {
+            const int64_t to = (w0 + dep[u]) % cap * cb, from = (w0 + u) % cap * cb;
+            std::memcpy(&k[(size_t) to], &k0[(size_t) from], (size_t) cb);
+            std::memcpy(&v[(size_t) to], &v0[(size_t) from], (size_t) cb);
+        }
+        ck(cudaMemcpy(dk, k.data(), k.size(), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dv, v.data(), v.size(), cudaMemcpyHostToDevice));
+        call(t, 1, nullptr, one);
+        bad += std::memcmp(one.data(), &tree[(size_t) t * H * HD], one.size() * 2) != 0;
+    }
+    std::printf("%s: %d of %d tree rows differ from their paths' rows\n", name, bad, N);
+    check(bad == 0, name);
+    check(tree != plain, "the key table changes the rows");
+    for (void* x : {(void*) dq, (void*) dg, (void*) act, (void*) dk, (void*) dv, (void*) dp, (void*) dt, (void*) scr}) cudaFree(x);
+}
+
 }  // namespace
 
 int main() {
@@ -187,6 +269,10 @@ int main() {
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
+    run_tree("tree, sliding window across a ring wrap, fp16", 2048, 2112, 4216, mg::KvType::F16);
+    run_tree("tree, sliding window, int8", 2048, 4128, 3001, mg::KvType::I8);
+    run_tree("tree, global, nodes across a chunk's end, int8", 0, 1100, 1015, mg::KvType::I8);
+    run_tree("tree, global, from the first position, fp16", 0, 64, 0, mg::KvType::F16);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

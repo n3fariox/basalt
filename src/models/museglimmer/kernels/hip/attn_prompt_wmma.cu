@@ -11,7 +11,7 @@
 // share each tile of keys (rows of dims) and values (transposed: a dim's keys side by side) in shared memory, read and
 // converted to fp16 a tile ahead.
 #include "basalt/models/museglimmer/kernels.hpp"
-#include "models/museglimmer/kernels/kv_fp4.cuh"
+#include "models/museglimmer/kernels/hip/attn_wmma.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -23,49 +23,12 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-typedef _Float16 hf8 __attribute__((ext_vector_type(8)));
-typedef float ff8 __attribute__((ext_vector_type(8)));
+using namespace attn_wmma;
 
-constexpr int HD = kHeadDim, KS = HD / 16;
+constexpr int KS = HD / 16;
 constexpr int kKeys = 32, NK = kKeys / 16;   // keys a tile
 constexpr int kWaves = 8, kBlock = 32 * kWaves;
 constexpr int kPieces = kKeys * (HD / 8) / kBlock;   // 8-value pieces of a tile's keys (and of its values) a thread reads
-constexpr float kLog2e = 1.4426950408889634f;
-
-__device__ __forceinline__ ff8 mma(uint4 a, const uint4& b, ff8 c) {
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(hf8, a), __builtin_bit_cast(hf8, b), c);
-}
-__device__ __forceinline__ uint4 to_h8(const float (&v)[8]) {
-    hf8 h;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) h[i] = (_Float16) v[i];
-    return __builtin_bit_cast(uint4, h);
-}
-
-// Values c * 8 .. + 7 of head h of a cell (its first byte at `cell`) as fp16, the values attn_prompt.cu's converters give.
-template <KvType KF>
-__device__ __forceinline__ uint4 kv_piece(const uint8_t* cell, int n_kv, int h, int c) {
-    if constexpr (KF == KvType::F16) {
-        return *reinterpret_cast<const uint4*>(cell + (h * HD + 8 * c) * 2);
-    } else if constexpr (KF == KvType::N4) {
-        return kv4_decode8(*reinterpret_cast<const uint32_t*>(cell + h * (HD / 2) + 4 * c),
-                           cell[n_kv * (HD / 2) + h * (HD / kKvGroup4) + (c >> 1)]);
-    } else {
-        const uint2 w = *reinterpret_cast<const uint2*>(cell + h * HD + 8 * c);
-        hf8 o;
-        if constexpr (KF == KvType::F8) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                o[i] = __builtin_bit_cast(_Float16, (uint16_t) __nv_cvt_fp8_to_halfraw(
-                                                        (__nv_fp8_storage_t) (((i < 4 ? w.x : w.y) >> (8 * (i & 3))) & 0xff), __NV_E4M3).x);
-        } else {
-            const float s = (float) reinterpret_cast<const _Float16*>(cell + n_kv * HD)[h * (HD / kKvGroup) + 8 * c / kKvGroup];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) o[i] = (_Float16) ((float) (int8_t) ((i < 4 ? w.x : w.y) >> (8 * (i & 3))) * s);
-        }
-        return __builtin_bit_cast(uint4, o);
-    }
-}
 
 template <KvType KF>
 __global__ void __launch_bounds__(kBlock) attn_prompt_wmma_kernel(AttnPrompt a, int rows) {

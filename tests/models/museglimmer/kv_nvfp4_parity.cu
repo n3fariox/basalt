@@ -352,7 +352,11 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     const std::vector<float> os = down(dout_s, q.size()), oi = down(dout_i, q.size());
     const bool eq = std::memcmp(os.data(), oi.data(), q.size() * sizeof(float)) == 0;
     const bool fallback_ok = (k_short == 0x7f7f7f7fu) && (v_short == 0x7f7f7f7fu);
+#if defined(BASALT_HIP)   // hip/attn_prompt_wmma.cu converts inline whatever the planes hold: it must leave them alone
+    const bool written_ok = k_used == 0x7f7f7f7fu && v_used == 0x7f7f7f7fu;
+#else
     const bool written_ok = (k_used != 0x7f7f7f7fu) && (v_used != 0x7f7f7f7fu);
+#endif
     char what[128];
     std::snprintf(what, sizeof what, "prompt staged == inline bitwise + fallback (%s, %s)", label, kind);
     check(eq && fallback_ok && written_ok, what);
