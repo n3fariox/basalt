@@ -23,4 +23,6 @@ void product(const void*, const float*, int64_t, int64_t, const void*, const flo
 void product_bf16(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*) { missing("product_bf16"); }
 void product_add_bf16(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*) { missing("product_add_bf16"); }
 void swiglu(const void*, const void*, const float*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*, float*) { missing("swiglu"); }
+void rms_norm_quantize_static(const float*, const float*, float, int64_t, int64_t, const float*, void*, float*, void*) { missing("rms_norm_quantize_static"); }
+void swiglu_quantize_static(const void*, const void*, const float*, const float*, int64_t, int64_t, const void*, const float*, int64_t, const float*, void*, float*, void*) { missing("swiglu_quantize_static"); }
 }  // namespace basalt::prefill::fp4_dense

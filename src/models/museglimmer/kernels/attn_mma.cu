@@ -10,6 +10,9 @@
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#if defined(BASALT_HIP)
+#include "basalt/kernels/hip_wmma.cuh"
+#endif
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -76,6 +79,29 @@ struct RawLayout {
 };
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+#if defined(BASALT_HIP)   // the fragments through RDNA4's WMMA (hip_wmma.cuh); a copy is done when it is issued
+__device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    bk::hip_wmma::ldsm_x4(r0, r1, r2, r3, p);
+}
+__device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    bk::hip_wmma::ldsm_x4_t(r0, r1, r2, r3, p);
+}
+__device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    bk::hip_wmma::mma_m16n8k16_f16(c, a[0], a[1], a[2], a[3], b0, b1);
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+    *static_cast<uint4*>(dst) = ok ? *static_cast<const uint4*>(src) : uint4{0, 0, 0, 0};
+}
+__device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
+    *static_cast<uint32_t*>(dst) = ok ? *static_cast<const uint32_t*>(src) : 0u;
+}
+__device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+    *static_cast<uint2*>(dst) = ok ? *static_cast<const uint2*>(src) : uint2{0, 0};
+}
+__device__ __forceinline__ void cp_commit() {}
+template <int Pending>
+__device__ __forceinline__ void cp_wait() {}
+#else
 __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
@@ -103,6 +129,7 @@ template <int Pending>
 __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(Pending));
 }
+#endif   // BASALT_HIP
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -122,7 +149,7 @@ __device__ __forceinline__ float quad_sum(float v) {
 // each key and value as its fragment reads it, the conversion of the tiles' (so the same fp16 values reach the tensor
 // cores): a third of the shared memory, so an SM holds a few times the blocks.
 template <int RG, int KF, int kKeys = kDecKeys>
-__global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
+__global__ void __launch_bounds__((Cfg<RG, kKeys>::kThreads), 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG, kKeys>;
     using R = RawLayout<RG, KF, kKeys>;
     constexpr int KS = HD / 16, NT = HD / 8;   // 16-dim steps and 8-dim output tiles

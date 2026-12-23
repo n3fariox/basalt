@@ -5,6 +5,9 @@
 //   - Row-invariant across M, chunk splits, and multi-GPU splits with zero persistent weight dequantization buffer.
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "stq_prompt_internal.cuh"
+#if defined(BASALT_HIP)
+#include "models/museglimmer/kernels/hip/stq_wmma.hpp"
+#endif
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -28,7 +31,12 @@ void check_cuda(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
-std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+#if defined(BASALT_HIP)
+constexpr StqPromptMode kDefaultMode = StqPromptMode::Fp16;   // gfx12 has no FP8 matrix product
+#else
+constexpr StqPromptMode kDefaultMode = StqPromptMode::Mxfp8All;
+#endif
+std::atomic<int> g_prompt_mode{static_cast<int>(kDefaultMode)};
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
@@ -143,12 +151,20 @@ __global__ void __launch_bounds__(kNormThreads) stq_prompt_norm_fp16_in_kernel(
                 const bool nz = amax >= 0x1p-100f;
                 const int ex = nz ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
                 const float s = nz ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
+#if defined(BASALT_HIP)   // split128_hi's layout
+                const size_t P = (size_t) pad_rows(M);
+                hi[((size_t) (m * (K >> 4) + blk * 8 + (i128 >> 4)) * P + (size_t) t) * 16u + (size_t) (i128 & 15)] =
+                    __float2half_rn(vh * s);
+                if (i128 == 0)
+                    inv[(size_t) (m * nb + blk) * P + (size_t) t] = nz ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 1.f;
+#else
                 const size_t row = (size_t) m * (size_t) M + (size_t) t;
                 hi[row * (size_t) K + (size_t) blk * kHad + frag_pos(i128)] = __float2half_rn(vh * s);
                 if (i128 == 0) {
                     inv[((size_t) m * (size_t) nb + (size_t) blk) * (size_t) M + (size_t) t] =
                         nz ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
                 }
+#endif
             }
             __syncthreads();
         }
@@ -170,6 +186,7 @@ struct PromptGemmArgs {
     uint32_t mult, mask0, mask1;
 };
 
+#if !defined(BASALT_HIP)
 constexpr int kPromptWarps = 8;
 
 template<int N>
@@ -398,6 +415,8 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 2) stq_prompt_gemm_kernel(P
     prompt_gemm_stage<Policy, ACC_F16>(a, blockIdx.x, blockIdx.y, threadIdx.x, bsmem, wsmem);
 }
 
+#endif   // BASALT_HIP
+
 // ---- Stage 3: in-place output Hadamard-128 * svh, and stripped SwiGLU + fused down input transform -------------------
 
 __global__ void __launch_bounds__(kHad) stq_prompt_out_inplace_kernel(float* y, const uint16_t* svh, int64_t ld_y) {
@@ -445,6 +464,14 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
 
 template<bool ACC_F16>
 void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
+#if defined(BASALT_HIP)   // FP32 accumulation always (as ACC_F16 false)
+    StqRowsArgs r;
+    r.w[0] = a.w0, r.w[1] = a.w1;
+    r.hi = reinterpret_cast<const _Float16*>(a.hi), r.inv = a.inv, r.out = a.out, r.ld_y = a.ld_y;
+    r.K = a.K, r.T = a.M, r.row0 = a.row0, r.rows = a.strip_rows, r.n_mat = a.n_mat;
+    launch_stq_rows(r, a.n, true, st);
+    check_cuda("stq_prompt_rows");
+#else
     const dim3 grd((unsigned) (a.n_mat * (a.strip_rows / 64)), (unsigned) ((a.M + 127) / 128));
     const dim3 blk(32 * kPromptWarps);
     switch (a.n) {
@@ -458,6 +485,7 @@ void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
             break;
     }
     check_cuda("stq_prompt_gemm");
+#endif
 }
 
 PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, const __half* hi, const float* inv,
@@ -497,6 +525,11 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
                        x, x_bf16, gate.suh, up.suh, hi_in, sc.inv_in, (int) gate.K, M);
         check_cuda("stq_prompt_in_gu");
     }
+#if defined(BASALT_HIP)
+    const size_t act_rows = (size_t) pad_rows(M);   // up's activations after gate's padded rows
+#else
+    const size_t act_rows = (size_t) M;
+#endif
     const int F = (int) gate.rows;
     for (int f0 = 0; f0 < F; f0 += StqPromptScratch::kStripRows) {
         const int strip = std::min(StqPromptScratch::kStripRows, F - f0);
@@ -506,8 +539,8 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
             launch_prompt_gemm_t<false>(make_prompt_args(gate, &up, hi_in, sc.inv_in, sc.u_gu, strip, M, f0, strip), st);
         } else {
             launch_prompt_gemm_t<false>(make_prompt_args(gate, nullptr, hi_in, sc.inv_in, ug, strip, M, f0, strip), st);
-            launch_prompt_gemm_t<false>(make_prompt_args(up, nullptr, hi_in + (size_t) M * (size_t) gate.K,
-                                                         sc.inv_in + (size_t) M * (size_t) (gate.K / kHad), uu, strip, M,
+            launch_prompt_gemm_t<false>(make_prompt_args(up, nullptr, hi_in + act_rows * (size_t) gate.K,
+                                                         sc.inv_in + act_rows * (size_t) (gate.K / kHad), uu, strip, M,
                                                          f0, strip),
                                         st);
         }

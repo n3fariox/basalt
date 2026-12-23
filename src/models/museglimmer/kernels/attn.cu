@@ -86,7 +86,12 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
         const int64_t cell = key % c.cap;
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
         const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
+#if defined(BASALT_HIP)   // a load whose value nothing reads
+        const uint32_t v = *reinterpret_cast<const uint32_t*>((uintptr_t) a & ~(uintptr_t) 3);
+        asm volatile("" ::"v"(v));
+#else
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+#endif
     }
 }
 

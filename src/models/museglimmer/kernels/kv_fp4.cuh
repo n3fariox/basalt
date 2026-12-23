@@ -42,6 +42,22 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
+#if defined(BASALT_HIP)   // the magnitudes' fp16 high bytes (their low bytes are 0), times the scale (exact in fp16)
+    const auto val = [](uint32_t c) {
+        const uint32_t hi = (uint32_t) (0x464442403E3C3800ull >> (8 * (c & 7))) & 0xffu;
+        return __builtin_bit_cast(_Float16, (uint16_t) ((hi | ((c & 8) << 4)) << 8));
+    };
+    const _Float16 sc = __builtin_bit_cast(_Float16, (uint16_t) (sc2 & 0xffffu));
+    uint32_t w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t by = codes >> (8 * i);
+        const uint32_t lo = __builtin_bit_cast(uint16_t, (_Float16) (val(by & 15) * sc));
+        const uint32_t hi = __builtin_bit_cast(uint16_t, (_Float16) (val((by >> 4) & 15) * sc));
+        w[i] = lo | (hi << 16);
+    }
+    out = make_uint4(w[0], w[1], w[2], w[3]);
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -57,6 +73,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         "}\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
+#endif
     return out;
 }
 
