@@ -185,6 +185,12 @@ Command (`/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`, `Inkling-2-Mini-N
   - **`flash` 393K `KvPool` Concurrency (`--vision dynamic`)**: `par=6` `c=1 204.01` (`dec 217.99`), `c=2 267.03` (`280.34`), `c=4 347.67` (`367.41`), `c=6 429.00` (`453.14`), `think_c6 439.95` (`474.01`); `par=12` `wave1 dec 411.25 / wave2 wall 416.19` (`dec 510.17`, `0` err); `par=16` `wave1 dec 396.89 / wave2 wall 428.47` (`dec 499.68`, `0` err).
   - **1M `fp8` Passkey (`--max-context 1048576`)**: `@512K` (`591,623` tok → `'7394128'`) **PASS** (`pp 3,984.1 tok/s`, `tg 55.5 tok/s`, `17,578 MiB` free); `@960K` (`959,888` tok → `'5829461'`) **PASS** (`pp 2,735.9 tok/s`, `tg 42.4 tok/s`, `100%` cache hit).
 
+### Muse Glimmer 1.5 30B, STQ 2.50 bpw pack (one RX 9070 XT 16 GB, Windows, `--kv int8`)
+- Build with `museglimmer` in the model list. Native WMMA kernels in `src/models/museglimmer/kernels/hip/`: the STQ products (every rate, decode and prompt), the decode and the prompt attention; `src/kernels/cuda/gqa_window_hip.cu` runs a block drafter's attention.
+- `basalt-bench`, `--spec 16`: conv `109`, struct `413`, prose `78` tok/s; conv `36` tok/s with `--spec 0`; prefill `1,132` / `1,279` / `1,259` tok/s at 2k / 8k / 16k tokens.
+- The token embedding (0.7 GiB) stays in page-locked RAM on a HIP build: beside a Windows desktop's 3.3 GiB it pushed the prompt path's buffers into shared memory, which cut prefill to 413 tok/s.
+- Not ported or not run: the 8-bit pack's products, the image encoder.
+
 ## 5. Known HIP Limitations & Interconnect Probe
 
 ### Remaining Limitations
