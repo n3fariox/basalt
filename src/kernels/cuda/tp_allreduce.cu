@@ -343,6 +343,12 @@ bool sliced_begin_f32_impl(const float* in_local, float* out, float* my_recv_ag,
 }  // namespace
 
 bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, std::string& err) {
+#if defined(BASALT_HIP)
+    // the kernels build, but no pair of AMD cards has run them
+    (void) dev0; (void) dev1; (void) force; (void) link;
+    err = "--gpu-mode tensor: not supported by the HIP build";
+    return false;
+#else
     if (force == "host") {
         link = TpLink::Host;
         return true;
@@ -361,6 +367,7 @@ bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, 
         link = p2p ? TpLink::P2P : TpLink::Host;
     }
     return true;
+#endif
 }
 
 const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "host memory"; }

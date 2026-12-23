@@ -99,6 +99,13 @@ using cudaFunction_t = hipFunction_t;
 #define cudaDevAttrWarpSize hipDeviceAttributeWarpSize
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
 #define cudaDevAttrCooperativeLaunch hipDeviceAttributeCooperativeLaunch
+#define cudaDevAttrUnifiedAddressing hipDeviceAttributeUnifiedAddressing
+#define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
+#define cudaErrorSetOnActiveProcess hipErrorSetOnActiveProcess
+#define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
+#define cudaErrorInvalidDeviceFunction hipErrorInvalidDeviceFunction
+#define cudaErrorInvalidClusterSize hipErrorNotSupported
+#define cudaErrorNotSupported hipErrorNotSupported
 
 #ifndef __grid_constant__
 #define __grid_constant__
@@ -586,6 +593,34 @@ __device__ __forceinline__ double _basalt_ddiv_rd(double a, double b) { return _
 #define __fdiv_rd _basalt_fdiv_rd
 #define __ddiv_ru _basalt_ddiv_ru
 #define __ddiv_rd _basalt_ddiv_rd
+
+// libcu++'s <cuda/atomic>, as far as the kernels use it: the scope maps to HIP's, a fence to the shim's thread fences
+// (sequentially consistent, so at least the order asked for).
+namespace cuda {
+enum memory_order {
+    memory_order_relaxed = __ATOMIC_RELAXED,
+    memory_order_acquire = __ATOMIC_ACQUIRE,
+    memory_order_release = __ATOMIC_RELEASE,
+    memory_order_acq_rel = __ATOMIC_ACQ_REL,
+    memory_order_seq_cst = __ATOMIC_SEQ_CST,
+};
+enum thread_scope { thread_scope_system, thread_scope_device };
+template <typename T, thread_scope S = thread_scope_system>
+struct atomic_ref {
+    static constexpr int kScope = S == thread_scope_device ? __HIP_MEMORY_SCOPE_AGENT : __HIP_MEMORY_SCOPE_SYSTEM;
+    T* p;
+    __device__ __forceinline__ explicit atomic_ref(T& r) : p(&r) {}
+    __device__ __forceinline__ T load(memory_order o) const { return __hip_atomic_load(p, o, kScope); }
+    __device__ __forceinline__ void store(T v, memory_order o) const { __hip_atomic_store(p, v, o, kScope); }
+};
+__device__ __forceinline__ void atomic_thread_fence(memory_order, thread_scope s) {
+    if (s == thread_scope_device) __threadfence();
+    else __threadfence_system();
+}
+}  // namespace cuda
+#define __NV_ATOMIC_ACQ_REL __ATOMIC_ACQ_REL
+#define __NV_THREAD_SCOPE_DEVICE __HIP_MEMORY_SCOPE_AGENT
+#define __nv_atomic_fetch_add(p, v, order, scope) __hip_atomic_fetch_add(p, v, order, scope)
 
 // prefetch.global.L2 / cp.async.bulk.prefetch: a hint with no semantics.
 __device__ __forceinline__ void basalt_prefetch_l2(const void*) {}

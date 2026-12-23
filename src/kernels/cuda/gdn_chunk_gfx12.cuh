@@ -1,5 +1,5 @@
 // src/kernels/cuda/gdn_chunk_gfx12.cuh - the prompt GDN's chunk recurrence on RDNA4 (gfx12) WMMA, included by
-// gdn_prompt.cu inside its namespace (QkChunk, Control, vector_index, fragment_index, conv_silu, ld1, CK, S, HK).
+// gdn_prompt.cu inside its namespace (QkChunk, Control, vector_index, fragment_index, conv_silu, ld1, CK, S).
 //
 // Block (value head, NW * 16 value columns), wave w owning 16 of the columns and all 128 key rows of the state as eight
 // 16 x 16 FP32 WMMA accumulators.  gfx12's accumulator layout (lane l: column l % 16, rows (l / 16) * 8 + i) is its B
@@ -27,8 +27,8 @@ template <int NW> struct alignas(16) Buf {
 
 __device__ __forceinline__ unsigned short bf_bits(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
 
-template <class In, int HV, int NW> struct Loader {
-    static constexpr int NT = NW * 32, C = conv_channels<HV>();
+template <class In, int HK, int HV, int NW> struct Loader {
+    static constexpr int NT = NW * 32, C = conv_channels<HK, HV>();
     static constexpr int EL = 16 / (int) sizeof(In), VPR = NW * 16 / EL;   // values a piece, pieces a row
     static constexpr int QKP = 2 * CK * (S / 8), CTP = 2 * 64 + 8, VP = (CK + 3) * VPR;
     static constexpr int NQK = (QKP + NT - 1) / NT, NCT = (CTP + NT - 1) / NT, NV = (VP + NT - 1) / NT;
@@ -105,13 +105,13 @@ template <class In, int HV, int NW> struct Loader {
     }
 };
 
-template <class In, int HV, int NW>
+template <class In, int HK, int HV, int NW>
 __global__ void __launch_bounds__(NW * 32) gdn_chunk_gfx12_kernel(float* __restrict__ state, const float* __restrict__ hist,
                                                                   const In* __restrict__ qkv, const float* __restrict__ conv_w,
                                                                   const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
                                                                   __nv_bfloat16* __restrict__ y, int T) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    constexpr int C = conv_channels<HV>(), NB = S / (NW * 16);
+    constexpr int C = conv_channels<HK, HV>(), NB = S / (NW * 16);
     __shared__ Buf<NW> buf[2];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int head = blockIdx.x / NB, vstart = (blockIdx.x % NB) * NW * 16;
@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(NW * 32) gdn_chunk_gfx12_kernel(float* __restr
 #pragma unroll
     for (int i = 0; i < 4; ++i) w[i] = conv_w[(ch0 + col) * 4 + i];
 
-    Loader<In, HV, NW> ld;
+    Loader<In, HK, HV, NW> ld;
     ld.load(qkc, ctc, vsrc, 0, T, tid);
     ld.store(buf[0], hist, ch0, 0, T, tid);
     __syncthreads();
@@ -208,9 +208,9 @@ __global__ void __launch_bounds__(NW * 32) gdn_chunk_gfx12_kernel(float* __restr
 #endif
 }
 
-template <class In, int HV, int NW>
+template <class In, int HK, int HV, int NW>
 void launch(float* state, const float* hist, const In* qkv, const float* conv_w, const QkChunk* qk, const Control* ctl,
             __nv_bfloat16* y, int T, cudaStream_t s) {
-    gdn_chunk_gfx12_kernel<In, HV, NW><<<HV * (S / (NW * 16)), NW * 32, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, T);
+    gdn_chunk_gfx12_kernel<In, HK, HV, NW><<<HV * (S / (NW * 16)), NW * 32, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, T);
 }
 }  // namespace gfx12

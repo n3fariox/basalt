@@ -41,10 +41,16 @@ inline cudaError_t copy_cpu_inputs(float* host, const float* x, size_t width, co
         src[runs] = x + (size_t) tokens[first] * width;
         bytes[runs++] = (i - first) * width * sizeof(float);
     }
+#if defined(BASALT_HIP)
+    for (size_t i = 0; i < runs; ++i)
+        if (const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyDeviceToHost, stream); e != cudaSuccess) return e;
+    return cudaSuccess;
+#else
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t first = 0;
     return cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), runs, &attr, &first, 1, stream);
+#endif
 }
 
 }  // namespace basalt::prefill

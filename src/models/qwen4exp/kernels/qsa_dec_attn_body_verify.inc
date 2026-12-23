@@ -592,8 +592,12 @@ struct VSmem4Direct {
 };
 
 __device__ __forceinline__ void cp_async16_ca_zfill(void* dst, const void* src, bool valid) {
+#if defined(BASALT_HIP)
+    basalt_cp_async_zfill<16>(dst, src, valid ? 16 : 0);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
+#endif
 }
 __device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
     const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), b);
@@ -858,8 +862,8 @@ constexpr int VNW_ONE = 8, VSTG_ONE = 4;
 #endif
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
 #if defined(BASALT_HIP)
-static_assert(sizeof(VSmemOf<VSTG_ONE, false>) <= 64 * 1024 && sizeof(VSmemOf<VSTG_ONE, true>) <= 64 * 1024 &&
-                  sizeof(VSmemOf<VSTG_WIDE, false>) <= 64 * 1024 && sizeof(VSmemOf<VSTG_WIDE, true>) <= 64 * 1024,
+static_assert(sizeof(VSmem<VSTG_ONE>) <= 64 * 1024 && sizeof(VSmem<VSTG_WIDE>) <= 64 * 1024 &&
+                  sizeof(VSmem4Direct) <= 64 * 1024,
               "verify_attn: past RDNA4's 64 KiB of LDS");
 #endif
 template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {

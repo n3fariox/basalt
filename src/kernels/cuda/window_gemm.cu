@@ -24,7 +24,9 @@ namespace {
 
 using detail::Args;
 using detail::Kernel;
+#if !defined(BASALT_HIP)
 using detail::TmArgs;
+#endif
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -340,6 +342,7 @@ Plan plan_for(const Call& c, int groups = 1) {
     return p;
 }
 
+#if !defined(BASALT_HIP)   // tensor maps are NVIDIA's
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -378,6 +381,7 @@ detail::WMap code_map(const Matrix& m, int64_t K, int rs) {
     std::memcpy(&d, &t, sizeof d);
     return cache[key] = d;
 }
+#endif
 
 int64_t part_rows(const Call& c) {
     if (c.epi == Epilogue::SwiGLU) return 2 * c.m[0].rows;
@@ -543,12 +547,15 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     a.act_out = (uint16_t*) c.act_out;
     a.partial = ws.partial;
     a.tickets = ws.tickets;
+#if !defined(BASALT_HIP)
     if (k.fn_tm) {
         TmArgs t{};
         t.a = a;
         for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
         launch_pdl(k.fn_tm, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, t);
-    } else {
+    } else
+#endif
+    {
         launch_pdl(k.fn, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, a);
     }
     check("window gemm");

@@ -126,7 +126,11 @@ router_early_3072_kernel(const float* __restrict__ x, const uint16_t* __restrict
 #pragma unroll
     for (int c = 0; c < 3; ++c) {
         const uint2* p = weights + threadIdx.x + kLogitThreads * c;
+#if defined(BASALT_HIP)
+        bits[c] = *p;
+#else
         asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(bits[c].x), "=r"(bits[c].y) : "l"(p) : "memory");
+#endif
     }
     pdl_wait();
     pdl_launch_dependents();
@@ -415,15 +419,23 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
 // Only the immutable latent weights are read before the wait. No early launch_dependents: a dependent starts when the
 // whole grid has finished, so it never sees a partial choice or projection.
 __device__ __forceinline__ float route_sum(float a, float b) {
+#if defined(BASALT_HIP)
+    return __fadd_rn(a, b);
+#else
     float v;
     asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(v) : "f"(a), "f"(b));
     return v;
+#endif
 }
 
 __device__ __forceinline__ float route_mac(float a, float b, float c) {
+#if defined(BASALT_HIP)
+    return fmaf(a, b, c);
+#else
     float v;
     asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(v) : "f"(a), "f"(b), "f"(c));
     return v;
+#endif
 }
 
 template <int NT, int R, int Tiles>

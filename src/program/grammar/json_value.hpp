@@ -25,8 +25,8 @@ struct JsonValue {
     std::vector<Member> members;                            ///< Object, in source order
 
     // the special members, defaulted after the class: pair<string, JsonValue> needs JsonValue complete, and a
-    // compiler may instantiate an implicit destructor at the class head (clang with libstdc++ 16)
-    JsonValue() = default;
+    // compiler may instantiate an implicit destructor at the class head (clang with libstdc++ 16; MSVC's vector in any constructor)
+    JsonValue();
     JsonValue(const JsonValue&);
     JsonValue(JsonValue&&) noexcept;
     JsonValue& operator=(const JsonValue&);
@@ -138,12 +138,6 @@ struct JsonValue {
         return o + "\"";
     }
 };
-inline JsonValue::JsonValue(const JsonValue&) = default;
-inline JsonValue::JsonValue(JsonValue&&) noexcept = default;
-inline JsonValue& JsonValue::operator=(const JsonValue&) = default;
-inline JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
-inline JsonValue::~JsonValue() = default;
-
 // One object member. A named aggregate, not std::pair<std::string, JsonValue>: libstdc++'s constrained
 // pair default constructor evaluates __is_implicitly_default_constructible<JsonValue> (so JsonValue{}
 // and its destructor, which destroys this very vector) while pair is still being defined, a cycle clang
@@ -152,6 +146,13 @@ struct Member {
     std::string first;
     JsonValue second;
 };
+
+inline JsonValue::JsonValue() = default;
+inline JsonValue::JsonValue(const JsonValue&) = default;
+inline JsonValue::JsonValue(JsonValue&&) noexcept = default;
+inline JsonValue& JsonValue::operator=(const JsonValue&) = default;
+inline JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+inline JsonValue::~JsonValue() = default;
 
 inline const JsonValue* JsonValue::get(const std::string& key) const {
     for (const auto& m : members) if (m.first == key) return &m.second;

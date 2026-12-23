@@ -122,8 +122,8 @@ bool Session::skip_draft_for_series(int rows) const {
 
 int Session::max_lookup_window() const {
     // Request storage must fit the widest round even if several slots were active at admission.
-    if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
-    return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
+    if (e_.solo()) return e_.mtp_on || e_.df_on || e_.lookup_spec ? e_.S : 1;
+    return e_.batch_spec || e_.lookup_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
 }
 
 int Session::solo_series_rows(const SeriesHistory& h) const {

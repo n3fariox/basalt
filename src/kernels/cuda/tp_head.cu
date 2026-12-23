@@ -4,7 +4,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_sync.cuh"
 
+#if !defined(BASALT_HIP)   // HIP takes the sort-free pass (tp_head_push_kernel's fallback): the ROCm SDK ships no hipCUB
 #include <cub/block/block_merge_sort.cuh>
+#endif
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -70,16 +72,20 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
                     uint64_t* __restrict__ peer_topk_base, const int32_t* __restrict__ keep_d,
                     int r0, int r1_vec, int ld_vec, bool striped,
                     uint64_t* head_epoch, uint64_t* peer_head_sig, uint32_t* head_arrive) {
+#if !defined(BASALT_HIP)
     using Sort1 = cub::BlockMergeSort<uint64_t, 256, 1>;
     using Sort2 = cub::BlockMergeSort<uint64_t, 256, 2>;
+#endif
     __shared__ uint64_t s_ep;
     __shared__ int s_keep;
     __shared__ uint64_t s_cut;
     __shared__ int s_ncand;
     __shared__ uint64_t s_cand[512];
     __shared__ union {
+#if !defined(BASALT_HIP)
         typename Sort1::TempStorage sort1;
         typename Sort2::TempStorage sort2;
+#endif
         uint64_t warp_red[8];
     } smem;
 
@@ -128,6 +134,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
             if (lane == 0) st_wt_u64(peer_topk_slot + (size_t) t * TpSync::kHeadSub + sub, wv);
         }
     } else {
+#if !defined(BASALT_HIP)
         // Pass 1: per-thread maximum key across the slice (guarantees every top-keep element >= keep-th thread max).
         uint64_t tmax = 0ull;
         for (int i = v_lo + tid; i < v_hi; i += 256) {
@@ -167,7 +174,9 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
         }
         __syncthreads();
         const int ncand = s_ncand;
+#endif
         uint64_t* dst_k = peer_topk_slot + ((size_t) t * TpSync::kHeadSub + sub) * TpSync::kHeadMaxK;
+#if !defined(BASALT_HIP)
         if (ncand <= 512) {
             uint64_t items2[2];
             items2[0] = (2 * tid < ncand) ? s_cand[2 * tid] : 0ull;
@@ -176,7 +185,9 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
             Sort2(smem.sort2).Sort(items2, TpHeadKeyDesc{});
             if (2 * tid < keep) st_wt_u64(dst_k + 2 * tid, items2[0]);
             if (2 * tid + 1 < keep) st_wt_u64(dst_k + 2 * tid + 1, items2[1]);
-        } else {
+        } else
+#endif
+        {
             // Exact fallback for pathological inputs where >512 elements exceed the keep-th thread max.
             uint64_t prev = 0xffffffffffffffffull;
             for (int r = 0; r < keep; ++r) {

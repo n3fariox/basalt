@@ -13,29 +13,49 @@ namespace basalt::kernels::tp_detail {
 constexpr uint64_t kTimeoutNs = 1000000000ULL;
 
 __device__ __forceinline__ uint64_t global_ns() {
+#if defined(BASALT_HIP)
+    return basalt_globaltimer_ns();
+#else
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) {
+#if defined(BASALT_HIP)
+    __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+#endif
 }
 
 __device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t* ptr) {
+#if defined(BASALT_HIP)
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     uint64_t val;
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 __device__ __forceinline__ void st_release_gpu_u64(uint64_t* ptr, uint64_t val) {
+#if defined(BASALT_HIP)
+    __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+#endif
 }
 
 __device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
+#if defined(BASALT_HIP)
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     uint64_t val;
     asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 // A wait that times out or sees the abort word: the timeout word marks the pair as failed (the host fails the window
@@ -62,37 +82,61 @@ __device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t 
 }
 
 __device__ __forceinline__ void st_wt_v4_f32(float4* ptr, float4 val) {
+#if defined(BASALT_HIP)
+    *ptr = val;
+#else
     asm volatile("st.global.wt.v4.f32 [%0], {%1, %2, %3, %4};"
                  :: "l"(ptr), "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void st_wt_v4_u32(uint4* ptr, uint4 val) {
+#if defined(BASALT_HIP)
+    *ptr = val;
+#else
     asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "l"(ptr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w) : "memory");
+#endif
 }
 
 __device__ __forceinline__ float4 ld_cg_v4_f32(const float4* ptr) {
+#if defined(BASALT_HIP)
+    return *ptr;
+#else
     float4 val;
     asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
                  : "=f"(val.x), "=f"(val.y), "=f"(val.z), "=f"(val.w) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 __device__ __forceinline__ uint4 ld_cg_v4_u32(const uint4* ptr) {
+#if defined(BASALT_HIP)
+    return *ptr;
+#else
     uint4 val;
     asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 __device__ __forceinline__ void st_wt_u64(uint64_t* ptr, uint64_t val) {
+#if defined(BASALT_HIP)
+    *const_cast<volatile uint64_t*>(ptr) = val;
+#else
     asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+#endif
 }
 
 __device__ __forceinline__ uint64_t ld_cg_u64(const uint64_t* ptr) {
+#if defined(BASALT_HIP)
+    return *const_cast<const volatile uint64_t*>(ptr);
+#else
     uint64_t val;
     asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 // Strict total order matching sampler.cu: larger finite value wins, lower token id wins ties, -inf/NaN -> 0.

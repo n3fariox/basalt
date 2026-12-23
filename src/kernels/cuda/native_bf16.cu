@@ -103,7 +103,11 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     const int npairs = n_in / 2;
     const uint32_t first_weight = t < npairs ? weights2[t] : 0u;
     for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
+#if defined(BASALT_HIP)
+        basalt_prefetch_l2(weights2 + pair);
+#else
         asm volatile("prefetch.global.L2 [%0];" ::"l"(weights2 + pair));
+#endif
     pdl_wait();
     __shared__ float partials[32];
     if constexpr (BLOCK_SIZE > 32) {
@@ -422,7 +426,11 @@ __global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
         const uintptr_t lo = (base + 15) & ~(uintptr_t) 15;
         const uintptr_t hi_end = end & ~(uintptr_t) 15;
         if (hi_end > lo)
+#if defined(BASALT_HIP)
+            basalt_prefetch_l2(reinterpret_cast<const void*>(lo));
+#else
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(lo), "r"((uint32_t) (hi_end - lo)) : "memory");
+#endif
     }
     pdl_wait();
     const int k0 = blockIdx.y * NT;

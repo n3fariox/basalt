@@ -100,6 +100,8 @@ template <int F, int P> __device__ __forceinline__ int swz(int r) {
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+// (named by the tensor-map path, which HIP never instantiates: TM is false there)
+__device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) reinterpret_cast<uintptr_t>(p); }
 __device__ __forceinline__ void lds_barrier() {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait 0xffff" ::: "memory");

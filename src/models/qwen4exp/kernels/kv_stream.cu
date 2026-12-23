@@ -662,9 +662,13 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
 namespace {
 
 __device__ __forceinline__ unsigned long long disk_gtimer_ns() {
+#if defined(BASALT_HIP)
+    return basalt_globaltimer_ns();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 __device__ __forceinline__ void copy_vec16(void* dst, const void* src, int bytes, int lane, int stride) {

@@ -6,7 +6,11 @@ namespace {
 // order. The zero input still contributes a zero integer product.
 __device__ __forceinline__ int sector_load(const unsigned short* p, int active) {
     int q = 0;
+#if defined(BASALT_HIP)
+    if (active) q = *p;
+#else
     asm("{ .reg .pred take; setp.ne.b32 take, %1, 0; @take ld.global.cg.u16 %0, [%2]; }" : "+r"(q) : "r"(active), "l"(p));
+#endif
     return q;
 }
 

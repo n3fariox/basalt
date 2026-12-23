@@ -34,8 +34,12 @@ __global__ void pair_layout(const uint8_t* __restrict__ src, uint8_t* __restrict
 
 __device__ __forceinline__ unsigned conditional_word(const unsigned* p, unsigned mask) {
     unsigned value = 0;
+#if defined(BASALT_HIP)
+    if (mask) value = *p;
+#else
     asm("{ .reg .pred active; setp.ne.b32 active,%1,0; @active ld.global.cg.b32 %0,[%2]; }"
         : "+r"(value) : "r"(mask), "l"(p));
+#endif
     return value;
 }
 

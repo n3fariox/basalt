@@ -65,10 +65,15 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
 
 // E2M1 values doubled to signed bytes via register prmt.b32 (zero LUT/constant loads).
 __device__ __forceinline__ uint32_t mx4_four(uint32_t x) {
+#if defined(BASALT_HIP)   // no sign-replicating shuffle: both signs' values, then a pick by each nibble's top bit
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0C080604u, x), neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, x);
+    return __byte_perm(pos, neg, 0x3210u | ((x & 0x8888u) >> 1));
+#else
     uint32_t a, b;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a) : "r"(0x8281807fu), "r"(0x8b878583u), "r"(x));
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(b) : "r"(0x7d7e7f7fu), "r"(0x74787a7cu), "r"(x ^ 0x8888u));
     return a + b - 0x7f7f7f7fu;
+#endif
 }
 __device__ __forceinline__ int2 mx4_join(uint32_t lo, uint32_t hi) {
     const uint32_t a = mx4_four(lo), b = mx4_four(hi);
