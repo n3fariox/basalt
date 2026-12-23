@@ -82,8 +82,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
             stq_.attn_pool_bytes = qp_bytes;
             stq_.mlp_pool_bytes = attn_pool_bytes;
-            stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
-            stq_.inv_down = c.take<float>(C * (F / 128));
+            stq_.inv_in = c.take<float>(StqPromptScratch::kInvTables * 2u * C * (size_t) (max_e / 128));
+            stq_.inv_down = c.take<float>(StqPromptScratch::kInvTables * C * (F / 128));
             stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
         } else {
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
@@ -298,7 +298,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+#if defined(BASALT_HIP)   // the planes also hold the values turned for WMMA: worth it for any cache of a few blocks' rows
+        const bool staged = rows >= 128;
+#else
+        const bool staged = a.kv_type != KvType::F16 && rows >= 128 && pos0 + rows >= 4096;
+#endif
+        if (staged && !m.cut().split()) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;

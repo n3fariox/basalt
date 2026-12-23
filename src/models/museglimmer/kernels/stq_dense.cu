@@ -87,8 +87,8 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     s.hi_down = pool ? reinterpret_cast<uint16_t*>(pool + hi_down_off) : nullptr;
     s.attn_pool_bytes = pool_bytes;
     s.mlp_pool_bytes = pool_bytes;
-    s.inv_in = c.take<float>(2u * (size_t) rows * (size_t) (max_e / kHad));
-    s.inv_down = c.take<float>((size_t) rows * (size_t) (max_f / kHad));
+    s.inv_in = c.take<float>(StqPromptScratch::kInvTables * 2u * (size_t) rows * (size_t) (max_e / kHad));
+    s.inv_down = c.take<float>(StqPromptScratch::kInvTables * (size_t) rows * (size_t) (max_f / kHad));
     s.u_gu = c.take<float>(2u * (size_t) rows * (size_t) StqPromptScratch::kStripRows);
 }
 

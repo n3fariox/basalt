@@ -8,7 +8,7 @@
 // memory for the weights.
 //
 // The FP32 accumulators run in the units of the 128-input block at hand: from one block to the next they are multiplied by
-// the ratio of its scale to the next one's, a power of two (exact).
+// the ratio of its scale to the next one's, a power of two (exact). A prompt's ratios are worked out once (stq_scale_steps).
 #pragma once
 
 #include "models/museglimmer/kernels/hip/stq_wmma.hpp"
@@ -205,89 +205,103 @@ __global__ void __launch_bounds__(32 * kSliceWaves) stq_rows_slice_kernel(StqRow
     }
 }
 
-constexpr int kBandWaves = 8, kPromptGroups = 8, kStageTiles = 4;
+constexpr int kBandWaves = 8, kPromptGroups = 8;   // row waves a prompt block (32 rows each), groups of 16 tokens a wave
 
-// Prompt: a block takes 128 tokens, a wave 32 rows over the whole of K; the tokens' tiles go through shared memory once for
-// the block's waves, 64 inputs a step, their reads a step ahead.
-template <int N>
-__global__ void __launch_bounds__(32 * kBandWaves) stq_rows_band_kernel(StqRowsArgs a) {
-    constexpr int NG = kPromptGroups, kTok = NG * kTokTile, kQ = kStageTiles * kTok * 2 / (32 * kBandWaves);
-    __shared__ __attribute__((aligned(16))) uint4 xs[kStageTiles][kTok][2];
+// Prompt: a wave takes 32 rows and 128 tokens over the whole of K, a block kBandWaves x TW of them. Each 16-input tile of
+// the tokens, and with TW > 1 of the decoded weights, goes through shared memory once for the block, two tiles in turn: a
+// step uses one while the next is stored, so it takes one barrier. A shared fragment's 32 pieces lie in lane order: other
+// orders cost twice the shared memory cycles.
+template <int N, int TW>
+__global__ void __launch_bounds__(32 * kBandWaves * TW) stq_rows_band_kernel(StqRowsArgs a) {
+    constexpr int NG = kPromptGroups, WV = kBandWaves * TW, kTok = NG * kTokTile, kHalves = 2 * kBandWaves;
+    static_assert(NG * TW == WV);   // each wave stages one group of tokens
+    constexpr bool kShared = TW > 1;
+    constexpr int DW = kShared ? 1 : 2;   // half tiles a wave decodes a step
+    __shared__ __attribute__((aligned(16))) uint4 xs[2][WV][32];
+    __shared__ __attribute__((aligned(16))) uint4 ws[kShared ? 2 : 1][kShared ? kHalves : 1][32];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, r = lane & 15, hk = lane >> 4;
+    const int rw = wave % kBandWaves, tw = wave / kBandWaves;
     const LaneBits<N> L(lane);
     const int bands = a.rows / 32, blocks = (bands + kBandWaves - 1) / kBandWaves;
-    const int m = blockIdx.x / blocks, band = (blockIdx.x % blocks) * kBandWaves + wave;
-    const bool live = band < bands;   // a last block's waves past the rows only stage
-    const int P = pad_rows(a.T), kt_n = a.K / 16, nb = a.K / kHad, tok0 = blockIdx.y * kTok;
-    const int tokens = P - tok0 < kTok ? P - tok0 : kTok;
-    const uint32_t* w = a.w[m] + (size_t) (a.row0 / 32 + (live ? band : 0)) * kt_n * N;
-    const uint4* x = reinterpret_cast<const uint4*>(a.hi) + ((size_t) m * kt_n * P + tok0) * 2;
-    const float* inv = a.inv + (size_t) m * nb * P + tok0 + hk * 8;
+    const int m = blockIdx.x / blocks, band0 = (blockIdx.x % blocks) * kBandWaves, band = band0 + rw;
+    const int P = pad_rows(a.T), kt_n = a.K / 16, nb = a.K / kHad, tok0 = blockIdx.y * kTok * TW, tokw = tok0 + tw * kTok;
+    const bool live = band < bands && tokw < P;       // the waves past the rows or tokens only stage
+    const bool staged = tok0 + wave * kTokTile < P;   // the wave's group of tokens to stage
+    const bool decodes = !kShared || wave < kHalves;
+    const uint4* x = reinterpret_cast<const uint4*>(a.hi) + ((size_t) m * kt_n * P + tok0 + wave * kTokTile + r) * 2 + hk;
+    const float* step = a.inv + (size_t) m * nb * P + tokw + hk * 8;
+    const int dband = kShared ? band0 + wave / 2 : band, dhalf = kShared ? wave & 1 : 0;
+    const uint32_t* w = a.w[m] + (size_t) (a.row0 / 32 + (dband < bands ? dband : 0)) * kt_n * N + dhalf * (N / 2);
     ff8 acc[2][NG];
 #pragma unroll
     for (int h = 0; h < 2; ++h)
 #pragma unroll
         for (int g = 0; g < NG; ++g) acc[h][g] = ff8{0, 0, 0, 0, 0, 0, 0, 0};
-    HalfWords wq[kStageTiles][2];
-    uint4 xq[kQ];
-    const auto load = [&](int kt, bool first) {
+    uint4 xq = {0, 0, 0, 0};
+    HalfWords wq[DW];
+    const auto load_x = [&](int kt) {
+        if (staged) xq = x[(size_t) kt * P * 2];
+    };
+    const auto load_w = [&](int kt) {
+        if (!decodes) return;
 #pragma unroll
-        for (int i = 0; i < kQ; ++i) {
-            const int c = tid + i * 32 * kBandWaves, z = c / (2 * kTok), e = c % (2 * kTok);   // tile z, token e / 2, half e % 2
-            xq[i] = e < 2 * tokens ? x[(size_t) (kt + z) * P * 2 + e] : uint4{0, 0, 0, 0};
+        for (int h = 0; h < DW; ++h) {
+            const uint32_t* half = w + (size_t) kt * N + h * (N / 2);
+            wq[h] = kt == 0 && dhalf == 0 && h == 0 ? L.load_first(half) : L.load(half);
         }
-#pragma unroll
-        for (int z = 0; z < kStageTiles; ++z)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const uint32_t* half = w + (size_t) (kt + z) * N + h * (N / 2);
-                wq[z][h] = first && z == 0 && h == 0 ? L.load_first(half) : L.load(half);
+    };
+    const auto store = [&](int buf) {
+        xs[buf][wave][lane] = xq;
+        if constexpr (kShared)
+            if (decodes) {
+                uint32_t b[4];
+                L.decode(wq[0], b);
+                ws[buf][wave][lane] = uint4{b[0], b[1], b[2], b[3]};
             }
     };
-    load(0, true);
-    for (int kt = 0; kt < kt_n; kt += kStageTiles) {
-        __syncthreads();   // the last step's reads of the stage are done
-#pragma unroll
-        for (int i = 0; i < kQ; ++i) {
-            const int c = tid + i * 32 * kBandWaves;
-            xs[c / (2 * kTok)][(c % (2 * kTok)) >> 1][c & 1] = xq[i];
+    load_x(0);
+    load_w(0);
+    store(0);
+    load_x(1);
+    if (kShared) load_w(1);
+    for (int kt = 0; kt < kt_n; ++kt) {
+        const int buf = kt & 1;
+        __syncthreads();   // tile kt is stored, tile kt - 1 no longer read
+        if (kt + 1 < kt_n) {
+            store(buf ^ 1);
+            if (kt + 2 < kt_n) {
+                load_x(kt + 2);
+                if (kShared) load_w(kt + 2);
+            }
         }
-        __syncthreads();
-        uint32_t b[kStageTiles][2][4];
+        uint32_t b[2][4];
 #pragma unroll
-        for (int z = 0; z < kStageTiles; ++z)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) L.decode(wq[z][h], b[z][h]);
-        if (kt + kStageTiles < kt_n) load(kt + kStageTiles, false);
+        for (int h = 0; h < 2; ++h) {
+            if constexpr (kShared) {
+                const uint4 v = ws[buf][rw * 2 + h][lane];
+                b[h][0] = v.x, b[h][1] = v.y, b[h][2] = v.z, b[h][3] = v.w;
+            } else {
+                L.decode(wq[h], b[h]);
+            }
+        }
+        if (!kShared && kt + 1 < kt_n) load_w(kt + 1);
         if (!live) continue;
 #pragma unroll
-        for (int z = 0; z < kStageTiles; ++z)
+        for (int g = 0; g < NG; ++g) {
+            const uint4 xv = xs[buf][tw * NG + g][lane];
 #pragma unroll
-            for (int g = 0; g < NG; ++g) {
-                const uint4 xv = xs[z][g * kTokTile + r][hk];
-#pragma unroll
-                for (int h = 0; h < 2; ++h) acc[h][g] = wmma_f16(xv, b[z][h], acc[h][g]);
-            }
-        if ((kt & 7) == 8 - kStageTiles) {   // a 128-input block's end
-            const int bl = kt >> 3;
-            const bool more = bl + 1 < nb;
-#pragma unroll
-            for (int g = 0; g < NG; ++g) {
-                if (g * kTokTile >= tokens) continue;
-                const float* i0 = inv + (size_t) bl * P + g * kTokTile;
-                const float* i1 = more ? i0 + P : i0;
-                const float4 c0 = reinterpret_cast<const float4*>(i0)[0], c1 = reinterpret_cast<const float4*>(i0)[1];
-                const float4 n0 = reinterpret_cast<const float4*>(i1)[0], n1 = reinterpret_cast<const float4*>(i1)[1];
-                const float cv[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
-                const float nv[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float f = more ? pow2_ratio(cv[j], nv[j]) : cv[j] * 4096.f;
-                    acc[0][g][j] *= f;
-                    acc[1][g][j] *= f;
-                }
-            }
+            for (int h = 0; h < 2; ++h) acc[h][g] = wmma_f16(xv, b[h], acc[h][g]);
         }
+        if ((kt & 7) == 7)   // a 128-input block's end
+#pragma unroll
+            for (int g = 0; g < NG; ++g) {
+                if (tokw + g * kTokTile >= P) continue;
+                const float4* s = reinterpret_cast<const float4*>(step + (size_t) (kt >> 3) * P + g * kTokTile);
+                const float4 s0 = s[0], s1 = s[1];
+                const ff8 f = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+                acc[0][g] *= f;
+                acc[1][g] *= f;
+            }
     }
     if (!live) return;
     float* out = a.out + (size_t) m * a.T * a.ld_y + band * 32 + r;
@@ -295,11 +309,29 @@ __global__ void __launch_bounds__(32 * kBandWaves) stq_rows_band_kernel(StqRowsA
     for (int g = 0; g < NG; ++g)
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int t = tok0 + g * kTokTile + hk * 8 + j;
+            const int t = tokw + g * kTokTile + hk * 8 + j;
             if (t >= a.T) continue;
             out[(size_t) t * a.ld_y] = acc[0][g][j];
             out[(size_t) t * a.ld_y + 16] = acc[1][g][j];
         }
+}
+
+/// The prompt product's launches. A block of 4 x 128 tokens decodes each weight once for all of them but fills a whole
+/// workgroup processor (32 of them), so it takes the rows that come out even; the rest go in blocks of 128 tokens.
+template <int N>
+void launch_stq_rows_prompt(const StqRowsArgs& a, cudaStream_t st) {
+    constexpr int kEven = 2048;   // rows: 8 blocks by 4 of 512 tokens
+    const auto go = [&](auto kernel, int tw, int first, int rows) {
+        if (rows <= 0) return;
+        StqRowsArgs q = a;
+        q.row0 += first, q.out += first, q.rows = rows;
+        const unsigned per = (unsigned) (kPromptGroups * kTokTile * tw), bands = (unsigned) (rows / 32);
+        const dim3 grid((unsigned) a.n_mat * ((bands + kBandWaves - 1) / kBandWaves), ((unsigned) a.T + per - 1) / per);
+        kernel<<<grid, 32 * kBandWaves * tw, 0, st>>>(q);
+    };
+    const int even = a.T > 1024 ? a.rows / kEven * kEven : 0;
+    go(stq_rows_band_kernel<N, 4>, 4, 0, even);
+    go(stq_rows_band_kernel<N, 1>, 1, even, a.rows - even);
 }
 
 template <int N>
@@ -307,8 +339,7 @@ void launch_stq_rows_n(const StqRowsArgs& a, bool prompt, cudaStream_t st) {
     const unsigned bands = (unsigned) (a.rows / 32);
     const auto tiles = [&](int per) { return (unsigned) ((a.T + per - 1) / per); };
     if (prompt) {
-        const dim3 grid((unsigned) a.n_mat * ((bands + kBandWaves - 1) / kBandWaves), tiles(kPromptGroups * kTokTile));
-        stq_rows_band_kernel<N><<<grid, 32 * kBandWaves, 0, st>>>(a);
+        launch_stq_rows_prompt<N>(a, st);
     } else if (a.T <= kTokTile) {
         stq_rows_slice_kernel<N, 1><<<dim3((unsigned) a.n_mat * bands, 1), 32 * kSliceWaves, 0, st>>>(a);
     } else {

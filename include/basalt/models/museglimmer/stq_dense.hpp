@@ -31,10 +31,15 @@ struct StqDecodeScratch {
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
     static constexpr int kStripRows = 2048;   ///< FFN gate/up strip width (multiple of 128, L2-friendly)
+#if defined(BASALT_HIP)
+    static constexpr size_t kInvTables = 2;   ///< the scales, then the steps between them (hip/stq_wmma.hpp)
+#else
+    static constexpr size_t kInvTables = 1;
+#endif
     uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
-    float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
+    float* inv_in = nullptr;       ///< [kInvTables][2][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
-    float* inv_down = nullptr;     ///< [C][F / 128] fp32
+    float* inv_down = nullptr;     ///< [kInvTables][C][F / 128] fp32
     float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip outputs)
     int max_rows = 0;
     int64_t max_e = 0;

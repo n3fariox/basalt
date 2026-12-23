@@ -187,7 +187,8 @@ Command (`/mnt/nvme-ai/models/Inkling-2-Mini-NVFP4-q8.basalt`, `Inkling-2-Mini-N
 
 ### Muse Glimmer 1.5 30B, STQ 2.50 bpw pack (one RX 9070 XT 16 GB, Windows, `--kv int8`)
 - Build with `museglimmer` in the model list. Native WMMA kernels in `src/models/museglimmer/kernels/hip/`: the STQ products (every rate, decode and prompt), the decode and the prompt attention; `src/kernels/cuda/gqa_window_hip.cu` runs a block drafter's attention.
-- `basalt-bench`, `--spec 16`: conv `109`, struct `413`, prose `78` tok/s; conv `36` tok/s with `--spec 0`; prefill `1,132` / `1,279` / `1,259` tok/s at 2k / 8k / 16k tokens.
+- `basalt-bench`, `--spec 16`: conv `109`, struct `413`, prose `78` tok/s; conv `36` tok/s with `--spec 0`; prefill about `1,410` / `1,650` / `1,650` tok/s at 2k / 8k / 16k tokens.
+- Limits measured for the prompt products: FP16 WMMA peaks at 97-103 TMAC/s, about 78 with real data, where the power limit takes the clock from 3.2 to 2.6 GHz; the products reach 53-59. A 16-byte shared memory read a lane takes 10.5 cycles a wave when the lanes' pieces lie side by side, 20 at a 32-byte stride.
 - The token embedding (0.7 GiB) stays in page-locked RAM on a HIP build: beside a Windows desktop's 3.3 GiB it pushed the prompt path's buffers into shared memory, which cut prefill to 413 tok/s.
 - Not ported or not run: the 8-bit pack's products, the image encoder.
 

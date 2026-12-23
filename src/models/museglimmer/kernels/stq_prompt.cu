@@ -488,6 +488,17 @@ void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
 #endif
 }
 
+/// What launch_prompt_gemm_t reads as `inv`: on gfx12 the steps between the blocks' scales, written behind them.
+const float* prompt_scales(float* inv, int64_t K, int M, int n_mat, cudaStream_t st) {
+#if defined(BASALT_HIP)
+    const float* steps = stq_scale_steps(inv, (int) (K / kHad), M, n_mat, st);
+    check_cuda("stq_scale_steps");
+    return steps;
+#else
+    return inv;
+#endif
+}
+
 PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, const __half* hi, const float* inv,
                                 float* out, int64_t ld_y, int M, int row0, int strip_rows) {
     const PairRow pr = pair_row(m0.rate_n);
@@ -530,17 +541,18 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
 #else
     const size_t act_rows = (size_t) M;
 #endif
+    const float* inv_gu = prompt_scales(sc.inv_in, gate.K, M, 2, st);
     const int F = (int) gate.rows;
     for (int f0 = 0; f0 < F; f0 += StqPromptScratch::kStripRows) {
         const int strip = std::min(StqPromptScratch::kStripRows, F - f0);
         float* ug = sc.u_gu;
         float* uu = sc.u_gu + (size_t) M * (size_t) strip;
         if (gate.rate_n == up.rate_n) {
-            launch_prompt_gemm_t<false>(make_prompt_args(gate, &up, hi_in, sc.inv_in, sc.u_gu, strip, M, f0, strip), st);
+            launch_prompt_gemm_t<false>(make_prompt_args(gate, &up, hi_in, inv_gu, sc.u_gu, strip, M, f0, strip), st);
         } else {
-            launch_prompt_gemm_t<false>(make_prompt_args(gate, nullptr, hi_in, sc.inv_in, ug, strip, M, f0, strip), st);
+            launch_prompt_gemm_t<false>(make_prompt_args(gate, nullptr, hi_in, inv_gu, ug, strip, M, f0, strip), st);
             launch_prompt_gemm_t<false>(make_prompt_args(up, nullptr, hi_in + act_rows * (size_t) gate.K,
-                                                         sc.inv_in + act_rows * (size_t) (gate.K / kHad), uu, strip, M,
+                                                         inv_gu + act_rows * (size_t) (gate.K / kHad), uu, strip, M,
                                                          f0, strip),
                                         st);
         }
@@ -584,7 +596,7 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
     bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st, x, x_bf16,
                    m.suh, m.suh, hi, inv, (int) m.K, M);
     check_cuda("stq_prompt_in");
-    const PromptGemmArgs args = make_prompt_args(m, nullptr, hi, inv, y, ld_y, M, 0, (int) m.rows);
+    const PromptGemmArgs args = make_prompt_args(m, nullptr, hi, prompt_scales(inv, m.K, M, 1, st), y, ld_y, M, 0, (int) m.rows);
     if (mode == StqPromptMode::Hybrid) launch_prompt_gemm_t<true>(args, st);
     else launch_prompt_gemm_t<false>(args, st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) M), dim3(kHad), 0, st, y,
@@ -622,7 +634,8 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     }
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
+    const float* inv_down = prompt_scales(sc.inv_down, down.K, M, 1, st);
+    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, inv_down, y, ld_y, M, 0, (int) down.rows), st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
     check_cuda("stq_prompt_down_out");
@@ -645,7 +658,8 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
     }
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
+    const float* inv_down = prompt_scales(sc.inv_down, down.K, M, 1, st);
+    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, inv_down, y, ld_y, M, 0, (int) down.rows), st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
     check_cuda("stq_prompt_norm_down_out");
