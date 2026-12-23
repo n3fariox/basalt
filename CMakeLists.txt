@@ -273,7 +273,7 @@ if(BASALT_BACKEND STREQUAL "HIP")
     "prefill_q8|${_hip_stub_dir}/q8_gemm_stub.cpp"
     "prefill_fp8|${_hip_stub_dir}/fp8_prefill_stub.cpp"
     "fp8_tma|${_hip_stub_dir}/fp8_tma_stub.cpp"
-    "kernels_tile|${_hip_stub_dir}/kernels_tile_stub.cpp"
+    "kernels_tile|${_hip_stub_dir}/kernels_tile_stub.cpp|${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/gqa_window_hip.cu"
     "model_qwen4exp_hc_fp8_mix|${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/kernels/hc_fp8_mix_hip.cu"
     "prefill_fp4|${_hip_stub_dir}/prefill_fp4_stub.cpp|${_hip_stub_dir}/fp4_dense_stub.cpp|${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_fp4_hip.cu|${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/q8_0_hip.cu"
     "prefill_mxfp8|${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mxfp8_hip.cu|${_hip_stub_dir}/mxfp8_stub.cpp"

@@ -779,11 +779,12 @@ int main(int argc, char** argv) {
             ck(cudaStreamBeginCapture(S, cudaStreamCaptureModeThreadLocal), "dm cap begin");
             basalt::kernels::gqa_window_attn_segs(dq_dm, NH_DM, NKV_DM, HD_DM, &cap_seg, 1, dscr_dm, scr_cells, do_dev, S, true);
             ck(cudaStreamEndCapture(S, &out_graph), "dm cap end");
+            unsigned int max_smem = 0;
+#if !defined(BASALT_HIP)   // the HIP kernel has one form and takes no dynamic shared memory
             size_t n_nodes = 0;
             ck(cudaGraphGetNodes(out_graph, nullptr, &n_nodes), "dm graph nodes count");
             std::vector<cudaGraphNode_t> nodes(n_nodes);
             if (n_nodes > 0) ck(cudaGraphGetNodes(out_graph, nodes.data(), &n_nodes), "dm graph nodes");
-            unsigned int max_smem = 0;
             for (cudaGraphNode_t nd : nodes) {
                 cudaGraphNodeType ty = cudaGraphNodeTypeEmpty;
                 ck(cudaGraphNodeGetType(nd, &ty), "dm node type");
@@ -793,6 +794,7 @@ int main(int argc, char** argv) {
                     if (kp.sharedMemBytes > max_smem) max_smem = kp.sharedMemBytes;
                 }
             }
+#endif
             return max_smem;
         };
 
@@ -807,7 +809,11 @@ int main(int argc, char** argv) {
         ck(cudaGetDevice(&dev_id), "dm dev");
         ck(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_id), "dm optin");
         // HD=256 NTL=2 uses extended dynamic SMEM (> 48 KiB); NTL=1 uses 0 dynamic SMEM.
+#if defined(BASALT_HIP)
+        const bool expect_ntl2 = false;
+#else
         const bool expect_ntl2 = optin >= 49664;
+#endif
         const bool smem_ok = !expect_ntl2 || warm_smem > 49152u;
 
         std::vector<float> a(hq_dm.size()), b(hq_dm.size());

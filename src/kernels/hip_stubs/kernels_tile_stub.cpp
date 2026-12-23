@@ -1,11 +1,10 @@
-// kernels_tile_stub.cpp - HIP (gfx1201) stand-ins for kernels_tile (moe_tile.cu, head_topk.cu, q8_mma.cu, gqa_attn.cu): the CUDA build's kernels are sm_90+ TMA / mbarrier / block-scaled tensor-core
+// kernels_tile_stub.cpp - HIP (gfx1201) stand-ins for kernels_tile (moe_tile.cu, head_topk.cu, q8_mma.cu; gqa_attn.cu's block attention is gqa_window_hip.cu): the CUDA build's kernels are sm_90+ TMA / mbarrier / block-scaled tensor-core
 // code with no RDNA4 form. Queries say "not available" so the engine takes its other routes; a product that is still
 // asked for stops the run with an error naming it (no silent wrong results).
 #include "basalt/log.hpp"
 
 #include <cstdint>
 #include <cstdlib>
-#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/q8_mma.hpp"
@@ -17,12 +16,6 @@ namespace {
     std::exit(1);
 }
 }  // namespace
-// the block drafters' attention (DFlash 2, DMTP)
-size_t gqa_decode_scratch_floats(int64_t, int, int, int) { return 0; }
-void gqa_warmup() {}
-void gqa_window_attn_segs(const float*, int, int, int, const GqaWindowSeg*, int, float*, int64_t, float*, void*, bool, uint16_t*) {
-    missing("gqa_window_attn_segs (a block drafter)");
-}
 namespace moe {
 bool tile_layout_ok(const NativeExpertLayout&) { return false; }
 size_t tile_row_bytes(int64_t n_embd) { return (size_t) n_embd * 2; }
