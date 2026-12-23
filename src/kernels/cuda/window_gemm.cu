@@ -278,7 +278,11 @@ const Kernel& kernel_for(const Call& c, int nt) {
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
+#if defined(__HIP_PLATFORM_AMD__)
+    return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
+#else
     return swiglu ? detail::nvfp4_swiglu() : detail::nvfp4();
+#endif
 }
 
 }  // namespace
@@ -504,8 +508,13 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         refuse("workspace too small", c);
     const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr bool wide = false;   // no tensor maps: one NVFP4 kernel, whole K a block
+    const Kernel& k = kernel_for(c, nt);
+#else
     const bool wide = c.fmt == Format::Nvfp4;
     const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+#endif
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {

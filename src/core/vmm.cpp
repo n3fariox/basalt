@@ -93,12 +93,13 @@ uint64_t granularity() {
 
 uint64_t host_granularity() { return 0; }
 bool host_mappable(int /*dev*/) { return false; }   // no host VMM on HIP (alloc_host returns null)
-uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped) { mapped = 0; return nullptr; }
+uint8_t* alloc_host(uint64_t /*bytes*/, uint64_t& mapped, bool /*all_devices*/) { mapped = 0; return nullptr; }
 void free_host(uint8_t* /*ptr*/, uint64_t /*mapped*/) {}
 
-uint8_t* reserve(uint64_t bytes) {
-    const uint64_t align = granularity();
-    if (align == 0) return nullptr;
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
+    const uint64_t g = granularity();
+    if (g == 0) return nullptr;
+    if (align < g) align = g;
     void* va = nullptr;
     if (hipMemAddressReserve(&va, static_cast<size_t>(bytes), static_cast<size_t>(align), nullptr, 0) != hipSuccess) {
         (void) hipGetLastError();

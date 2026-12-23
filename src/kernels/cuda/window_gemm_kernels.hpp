@@ -12,8 +12,13 @@ const Kernel& f8(int kw, int nt);
 const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
 /// NVFP4's planning kernels, alone and as a SwiGLU pair: their rows and residency set a call's slices.
+#if defined(__HIP_PLATFORM_AMD__)
+const Kernel& nvfp4(int nt);
+const Kernel& nvfp4_swiglu(int nt);
+#else
 const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();
+#endif
 /// NVFP4 windows at every width: more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt);

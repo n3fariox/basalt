@@ -60,6 +60,10 @@ bool tma_fits(int /*n_embd*/, int /*ff*/) { return false; }   // no TMA on HIP
 
 void run_batch(const Batch& /*b*/, void* /*stream*/) { throw std::runtime_error("fp4::run_batch not ported to HIP"); }
 
+void run_batches_tp(const Batch* /*bs*/, int /*nb*/, const TpAmax& /*h*/, void* /*stream*/) {
+    throw std::runtime_error("fp4::run_batches_tp not ported to HIP");
+}
+
 void warm() {}
 
 void run(const Product& /*p*/, void* /*stream*/) {

@@ -18,8 +18,8 @@ size_t plane_bytes(int64_t, int64_t) { return 0; }
 float* plane_scales(void*, int64_t, int64_t) { return nullptr; }
 void quantize(const void*, In, int64_t, int64_t, int64_t, void*, void*) { missing("quantize"); }
 void quantize_into(const void*, In, int64_t, int64_t, int64_t, int8_t*, float*, void*) { missing("quantize_into"); }
-void gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*, void*, size_t) { missing("gemm_segmented"); }
+void gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*, void*, size_t, const float*) { missing("gemm_segmented"); }
 Route route(const Segment*, int, int64_t, int64_t, Epilogue, size_t) { return Route{}; }
-void gemv_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { missing("gemv_segmented"); }
+void gemv_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*, const float*) { missing("gemv_segmented"); }
 void gemm(const void*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*) { missing("gemm"); }
 }  // namespace basalt::prefill::i8

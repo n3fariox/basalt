@@ -848,6 +848,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 #ifndef MID_VARIANT   // the 2048-wide build (mid_chain_a3b.cu) adds nothing on HIP
 namespace basalt::kernels {
 void mid_chain_init() {}
+void mid_chain_ready(int, int, int, int, bool) {}
 bool mid_chain_supported(const MidChainArgs&) { return false; }
 int mid_chain_ring_slots(int, int, int) { return 0; }
 bool mid_chain_out_exact(int, const void*, int, int) { return false; }
