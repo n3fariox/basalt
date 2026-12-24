@@ -138,8 +138,8 @@ __global__ __launch_bounds__(HD) void gqa_window_split_kernel(const float* __res
                 if constexpr (I8) {
                     const int64_t coff = cell * cs_code + (int64_t) hk * HD + d;
                     const int64_t soff = cell * cs_scale + (int64_t) hk * (HD / 64) + (d >> 6);
-                    kv = (float) q8.k[coff] * __half2float(reinterpret_cast<const __half*>(q8.ks)[soff]);
-                    vv = (float) q8.v[coff] * __half2float(reinterpret_cast<const __half*>(q8.vs)[soff]);
+                    kv = __half2float(__float2half((float) q8.k[coff] * __half2float(reinterpret_cast<const __half*>(q8.ks)[soff])));
+                    vv = __half2float(__float2half((float) q8.v[coff] * __half2float(reinterpret_cast<const __half*>(q8.vs)[soff])));
                 } else {
                     const int64_t off = cell * cs_f16 + (int64_t) hk * HD + d;
                     kv = __half2float(kc[off]);
@@ -244,6 +244,23 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 
 void gqa_warmup() {}
 
+void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
+                     int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
+                     float* out, void* stream, bool block, KvInt8 q8, int64_t min_pos) {
+    GqaWindowSeg seg;
+    seg.k_cache = k_cache;
+    seg.v_cache = v_cache;
+    seg.pos0 = pos0;
+    seg.T = T;
+    seg.hi = hi;
+    seg.window = window;
+    seg.cap = cap;
+    seg.block = block;
+    seg.q8 = q8;
+    seg.min_pos = min_pos;
+    gqa_window_attn_segs(q, n_head, n_kv, head_dim, &seg, 1, scratch, scratch_cells, out, stream, false, nullptr);
+}
+
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
                           float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > kGqaMaxGroup ||
@@ -257,7 +274,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
     for (int k = 0; k < n_seg; ++k) {
         const GqaWindowSeg& g = segs[k];
         if (g.T < 1 || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||
-            g.min_pos > g.pos0 || g.q8.fp4 || (g.q8.k != nullptr) != (segs[0].q8.k != nullptr)) {
+            g.min_pos > g.pos0 || g.q8.fp4 || g.q8.k8v5 || (g.q8.k != nullptr) != (segs[0].q8.k != nullptr)) {
             basalt::log::error("basalt", "gqa_window_attn_segs: invalid segment");
             std::exit(1);
         }
