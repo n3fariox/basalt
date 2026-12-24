@@ -14,8 +14,14 @@ namespace {
     std::exit(1);
 }
 }  // namespace
-size_t plane_bytes(int64_t, int64_t) { return 0; }
-float* plane_scales(void*, int64_t, int64_t) { return nullptr; }
+size_t plane_bytes(int64_t rows, int64_t cols) {
+    const size_t codes = (size_t) rows * (size_t) cols;
+    return ((codes + 15u) & ~size_t(15u)) + (size_t) rows * sizeof(float);
+}
+float* plane_scales(void* p, int64_t rows, int64_t cols) {
+    const size_t codes = (size_t) rows * (size_t) cols;
+    return reinterpret_cast<float*>(static_cast<uint8_t*>(p) + ((codes + 15u) & ~size_t(15u)));
+}
 void quantize(const void*, In, int64_t, int64_t, int64_t, void*, void*) { missing("quantize"); }
 void quantize_into(const void*, In, int64_t, int64_t, int64_t, int8_t*, float*, void*) { missing("quantize_into"); }
 void gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*, void*, size_t, const float*) { missing("gemm_segmented"); }
