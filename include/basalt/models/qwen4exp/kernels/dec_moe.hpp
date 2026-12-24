@@ -105,7 +105,8 @@ struct DecRouterArgs {
     bool norm = true;
     bool gate_value = false;              ///< `gate` as the sigmoid's value (dec_moe_combine's shared_gate) instead of its input
 };
-/// Whether dec_router_plan covers the launch: one GPU's plan and ring in mode 0.
+/// Whether dec_router_plan covers the launch: one GPU's plan and ring in mode 0, at most 32 entries (one warp plans
+/// them; more entries plan faster in dec_moe_route).
 bool dec_router_plan_ok(const DmRouteArgs& a);
 void dec_router_plan(const DecRouterArgs& p, void* stream);
 

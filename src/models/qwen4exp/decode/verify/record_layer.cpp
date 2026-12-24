@@ -402,7 +402,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         return ra;
     };
     // one GPU: the product, the pick and the route as one launch
-    const bool router_fused = !routed && router_multi && dm && sh_pair && !sh_fork && !glue_on && !pk_ring && n * (int) K <= kDmCap &&
+    const bool router_fused = !routed && router_multi && dm && sh_pair && !sh_fork && !glue_on && !pk_ring &&
                               v_.route_prior_ <= 0.0f && v_.route_tail_skip_ <= 0 &&
                               basalt::core::exp_flag("router_fused", 2) != 0 && dec_router_plan_ok(route_args());
     if (routed) {

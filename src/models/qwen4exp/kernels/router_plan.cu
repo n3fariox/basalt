@@ -11,7 +11,7 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int kRouterPairs = 5;   // input pairs a thread: 2560 values
+constexpr int kRouterPairs = 4;   // input pairs a thread: 2048 values
 
 // The plan of at most 32 entries by one warp: dm_group's groups and places (one token's picks are distinct, so each is a
 // group of its own).  Returns the entries for the CPU pool; every lane of the warp calls it.
@@ -103,69 +103,22 @@ __global__ void __launch_bounds__(kDmThreads) router_plan_kernel(DecRouterArgs p
     if (!s_last) return;
     __threadfence();   // the other blocks' rows, in every warp's cache
     if (tid == 0) *a.ctr = 0u;
-    for (int t = tid >> 5; t < a.n_tok; t += kDmThreads / 32)
+    if (const int t = tid >> 5; t < a.n_tok)
         route_row<REG, KT, NORM>(p.logits + (size_t) t * (REG * 32), p.ids + (size_t) t * KT, p.weights + (size_t) t * KT, tid & 31);
     if (p.gate_value && tid < a.n_tok) p.gate[tid] = __fdividef(1.0f, 1.0f + __expf(-p.gate[tid]));   // sigmoid_scale_rows_kernel's
     __syncthreads();
 
-    if (n <= 32) {   // one warp plans and rings
-        if (tid >= 32) return;
-        int n_vram = 0;
-        const int n_cpu = router_plan_few(a, p.ids, KT, n, tid, n_vram);
-        __threadfence();   // each lane's writes, before lane 0 rings
-        __syncwarp();
-        if (tid == 0) router_ring(a, n_vram, n_cpu);
-        return;
-    }
-
-    // dm_route_kernel's block 0 with one GPU (kinds 0 and -1)
-    __shared__ int32_t s_ids[kDmCap], s_kind[kDmCap], s_first[kDmCap], s_cnt[kDmCap], s_gstart[kDmCap];
-    __shared__ int32_t s_gidx[kDmCap], s_pos[kDmCap];
-    __shared__ int32_t s_ng, s_ne, s_ncpu;
-    if (tid == 0) s_ncpu = 0;
-    if (tid < n) s_ids[tid] = p.ids[tid];
-    __syncthreads();
-    if (tid < n) {
-        const int32_t e = s_ids[tid];
-        bool ok = e >= 0 && e < a.n_expert;
-        for (int j = tid - tid % KT; ok && j < tid; ++j) ok = s_ids[j] != e;
-        s_kind[tid] = ok && a.res0[e] >= 0 ? 0 : -1;
-        if (s_kind[tid] < 0) atomicAdd(&s_ncpu, 1);
-    }
-    __syncthreads();
-    DmPlan* plan = a.plan;
-    dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, plan->start, &s_ng, &s_ne);
-    if (tid < n) {
-        const int32_t kd = s_kind[tid];
-        plan->kind[tid] = kd;
-        a.ring_m->ids[tid] = s_ids[tid];
-        a.ring_m->kind[tid] = kd;
-        if (kd == 0) {
-            plan->dst[s_pos[tid]] = tid;
-            plan->tok[s_pos[tid]] = tid / KT;
-            if (s_first[tid]) {
-                const int32_t slot = a.res0[s_ids[tid]];
-                plan->ptr[s_gidx[tid]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
-                                                                                          : (size_t) slot * (size_t) a.blob));
-            }
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        plan->counts[0] = s_ng;
-        plan->counts[1] = s_ne;
-        plan->counts[2] = 0;
-        plan->counts[3] = s_ncpu;
-    }
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) router_ring(a, s_ne, s_ncpu);
+    if (tid >= 32) return;   // one warp plans and rings
+    int n_vram = 0;
+    const int n_cpu = router_plan_few(a, p.ids, KT, n, tid, n_vram);
+    __threadfence();   // each lane's writes, before lane 0 rings
+    __syncwarp();
+    if (tid == 0) router_ring(a, n_vram, n_cpu);
 }
 
 using RouterPlanFn = void (*)(DecRouterArgs);
 template <int NT, int R>
 RouterPlanFn router_plan_fn(int n_expert, int k, bool norm) {
-    if (n_expert == 512 && k == 10) return norm ? router_plan_kernel<NT, R, 16, 10, true> : router_plan_kernel<NT, R, 16, 10, false>;
     if (n_expert == 256 && k == 8) return norm ? router_plan_kernel<NT, R, 8, 8, true> : router_plan_kernel<NT, R, 8, 8, false>;
     return nullptr;
 }
@@ -173,8 +126,8 @@ RouterPlanFn router_plan_fn(int n_expert, int k, bool norm) {
 }  // namespace
 
 bool dec_router_plan_ok(const DmRouteArgs& a) {
-    return a.n_tok >= 1 && a.n_tok * a.k <= kDmCap && a.n_embd == 2 * kDmThreads * kRouterPairs &&
-           router_plan_fn<1, 4>(a.n_expert, a.k, true) != nullptr && a.res1 == nullptr && a.n_x == 0 && a.peer_cap == 0 && !a.xh &&
+    return a.n_tok >= 1 && a.n_tok * a.k <= 32 && a.n_embd == 2 * kDmThreads * kRouterPairs &&
+           router_plan_fn<1, 2>(a.n_expert, a.k, true) != nullptr && a.res1 == nullptr && a.n_x == 0 && a.peer_cap == 0 && !a.xh &&
            a.mode == 0 && a.sh_gw == nullptr && a.xq != nullptr && a.x_m != nullptr && (!a.rows || a.xq_m != nullptr);
 }
 
@@ -182,12 +135,10 @@ void dec_router_plan(const DecRouterArgs& p, void* stream) {
     const DmRouteArgs& a = p.route;
     if (!dec_router_plan_ok(a) || !stream || !p.w_router || !p.w_gate || !p.logits || !p.gate || !p.ids || !p.weights)
         throw std::invalid_argument("dec_router_plan: arguments the one-launch router does not cover");
-    // tokens and weight rows a block: mmvf_xs's for 2560 inputs
-    const int nt = a.n_tok == 1 ? 1 : a.n_tok <= 4 ? 2 : 4, r = a.n_tok <= 4 ? 4 : 2;
-    const RouterPlanFn fn = nt == 1   ? router_plan_fn<1, 4>(a.n_expert, a.k, p.norm)
-                            : nt == 2 ? router_plan_fn<2, 4>(a.n_expert, a.k, p.norm)
-                                      : router_plan_fn<4, 2>(a.n_expert, a.k, p.norm);
-    const dim3 grid((unsigned) (a.n_expert / r + 1), (unsigned) (a.n_tok + nt - 1) / nt);
+    // tokens and weight rows a block: mmvf_xs's for 2048 inputs
+    const int nt = a.n_tok == 1 ? 1 : 2;
+    const RouterPlanFn fn = nt == 1 ? router_plan_fn<1, 2>(a.n_expert, a.k, p.norm) : router_plan_fn<2, 2>(a.n_expert, a.k, p.norm);
+    const dim3 grid((unsigned) (a.n_expert / 2 + 1), (unsigned) (a.n_tok + nt - 1) / nt);
     fn<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("dec_router_plan launch: ") + cudaGetErrorString(e));
