@@ -1,307 +1,256 @@
-// src/kernels/hip_stubs/gqa_window_hip.cu - HIP (gfx1201) implementation of the block drafters' sliding-window GQA
-// attention (gqa_decode_scratch_floats, gqa_warmup, gqa_window_attn_segs).
+// src/kernels/hip_stubs/gqa_window_hip.cu - a block drafter's attention (gqa_attn.hpp gqa_window_attn, gqa_window_attn_segs) on
+// RDNA4's WMMA (gfx12): fp16 queries, keys, values and probabilities, fp32 sums, a base-2 online softmax over 32-key tiles.
 //
-// Supports head_dim 128 and 256, FP16 and int8 (non-FP4) KV caches, causal and bidirectional/block sliding windows,
-// ring buffer wrap (`cap`), device-resident positions (`pos_dev`), `wide` split counts, and optional BF16 `out16`.
+// gfx12: lane l holds row l % 16 of A and column l % 16 of B at inner index (l / 16) * 8 .. + 7, and of the result column
+// l % 16 at rows (l / 16) * 8 .. + 7. Scores are K . Q^T, so a lane gets its query row's scores for 8 keys: its piece of
+// the probabilities as the B of V^T . P^T, which gives it 8 output dims of the same row. Nothing is shuffled.
+//
+// A block takes 128 (position, head) rows of one segment and one key/value head, 16 a wave; its waves share each tile of
+// keys and (transposed) values in shared memory. One pass, no partial sums to merge (`scratch` is not read). The tiles
+// lie at multiples of 32 positions and an empty tile changes nothing, so a row's bits do not depend on its place, its
+// window's width or the other segments.
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/kv_cells.cuh"
 #include "basalt/log.hpp"
 
-#include <hip/hip_bf16.h>
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
 
-constexpr int kChunk = 32;
-constexpr int kDecSplits = 64;
-constexpr int kMaxSegs = kWindowSegsMax;
-constexpr float kNeg = -1e30f;
+typedef _Float16 hf8 __attribute__((ext_vector_type(8)));
+typedef float ff8 __attribute__((ext_vector_type(8)));
 
-struct WinRange {
-    int64_t pos0 = 0, hi = 0, window = 0, cap = 0, min_pos = 0;
-    int causal = 0, base = 0, block = 0;
+constexpr int kKeys = 32, NK = kKeys / 16;   // keys a tile
+constexpr int kWaves = 8, kBlock = 32 * kWaves, kRows = 16 * kWaves;
+
+struct WinSeg {
+    const uint16_t *kc = nullptr, *vc = nullptr;
+    KvInt8 q8 = {};
     const int32_t* pos_dev = nullptr;
+    int64_t cap = 0;
+    int pos0 = 0, T = 0, tail = 0;   // tail: the window's end past pos0
+    int window = 0, min_pos = 0, row0 = 0, block0 = 0;
+    bool causal = false, block = false;
 };
-
+template <int N>
 struct WinSegs {
-    int n = 1;
-    int row0[kMaxSegs + 1] = {};
-    const __half* kc[kMaxSegs] = {};
-    const __half* vc[kMaxSegs] = {};
-    KvInt8 q8[kMaxSegs] = {};
-    WinRange r[kMaxSegs];
+    int n = 0;
+    WinSeg s[N];
 };
-static_assert(sizeof(WinSegs) <= 32764, "WinSegs must fit kernel launch parameters");
 
-__device__ __forceinline__ int seg_of(const int* row0, int n, int row) {
-    int k = 0;
-    while (k + 1 < n && row >= row0[k + 1]) ++k;
-    return k;
+__device__ __forceinline__ ff8 mma(uint4 a, const uint4& b, ff8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(hf8, a), __builtin_bit_cast(hf8, b), c);
 }
-
-__device__ __forceinline__ int64_t row_pos0(const WinRange& r) { return r.pos_dev ? (int64_t) *r.pos_dev : r.pos0; }
-
-__device__ __forceinline__ int64_t row_hi(const WinRange& r, int t) {
-    return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + r.hi : r.hi);
-}
-
-__device__ __forceinline__ int64_t row_lo(const WinRange& r, int t) {
-    return r.window > 0 ? max(r.min_pos, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
-}
-
-__device__ __forceinline__ int64_t row_base(const WinRange& r, int64_t p0) {
-    if (!r.pos_dev || r.window <= 0) return (int64_t) r.base;
-    return max(r.min_pos, p0 - r.window + 1) / kChunk;
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
+__device__ __forceinline__ uint4 to_h8(const float (&v)[8]) {
+    hf8 h;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
-    return v;
+    for (int i = 0; i < 8; ++i) h[i] = (_Float16) v[i];
+    return __builtin_bit_cast(uint4, h);
 }
 
-template <int HD>
-__device__ __forceinline__ float block_sum(float v, float* smem) {
-    constexpr int kWarps = HD / 32;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    v = warp_sum(v);
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    float s = 0.0f;
-#pragma unroll
-    for (int w = 0; w < kWarps; ++w) s += smem[w];
-    __syncthreads();
-    return s;
-}
-
-// Block (split b, kv_head hk, row r): reads each K/V cell in the split once and updates all query heads in group hk.
-// Handles G <= 16 in tiles of up to 4 query heads per pass to keep register pressure low and avoid spills.
+// Values c * 8 .. + 7 of head h of a cell as fp16 (int8: code x scale, rounded to fp16)
 template <int HD, bool I8>
-__global__ __launch_bounds__(HD) void gqa_window_split_kernel(const float* __restrict__ q, int n_head, int n_kv,
-                                                              const WinSegs segs, int gx, float scale_log2,
-                                                              float* __restrict__ part) {
-    __shared__ float rsmem[HD / 32];
-    const int b = (int) blockIdx.x;
-    const int hk = (int) blockIdx.y;
-    const int row = (int) blockIdx.z;
-    const int d = (int) threadIdx.x;
-    const int G = n_head / n_kv;
-    const int h0 = hk * G;
-
-    const int k = seg_of(segs.row0, segs.n, row);
-    const int t = row - segs.row0[k];
-    const WinRange r = segs.r[k];
-    const int64_t p0 = row_pos0(r);
-    const int64_t lo = row_lo(r, t);
-    const int64_t hi = row_hi(r, t);
-    const int64_t base = row_base(r, p0);
-    const int64_t n_row_chunks = (hi + kChunk - 1) / kChunk - base;
-    const int64_t total_chunks = max((int64_t) 0, n_row_chunks);
-
-    const KvInt8 q8 = segs.q8[k];
-    const __half* kc = segs.kc[k];
-    const __half* vc = segs.vc[k];
-    const int64_t cs_f16 = q8.cs > 0 ? (q8.cs / 2) : ((int64_t) n_kv * HD);
-    const int64_t cs_code = q8.cs > 0 ? q8.cs : ((int64_t) n_kv * HD);
-    const int64_t cs_scale = q8.cs > 0 ? (q8.cs / 2) : ((int64_t) n_kv * (HD / 64));
-
-    const int64_t q_row_base = (int64_t) row * n_head * HD;
-
-    for (int g0 = 0; g0 < G; g0 += 4) {
-        const int gn = min(4, G - g0);
-        float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float m[4] = {kNeg, kNeg, kNeg, kNeg};
-        float l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
+__device__ __forceinline__ uint4 kv_piece(const uint16_t* f16, const int8_t* codes, const uint16_t* scales, int64_t cs, int64_t cell,
+                                          int n_kv, int h, int c) {
+    if constexpr (I8) {
+        const uint2 w = *reinterpret_cast<const uint2*>(kv_head(codes, cs, cell, n_kv, h, HD) + 8 * c);
+        const float s = (float) __builtin_bit_cast(_Float16, kv_head(scales, cs, cell, n_kv, h, HD / 64)[c / 8]);
+        hf8 o;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            if (g < gn) qv[g] = q[q_row_base + (int64_t) (h0 + g0 + g) * HD + d];
-        }
-
-        for (int64_t ci = b; ci < total_chunks; ci += gx) {
-            const int64_t c0 = (base + ci) * kChunk;
-            const int64_t p_start = max(lo, c0);
-            const int64_t p_end = min(hi, c0 + kChunk);
-            if (p_start >= p_end) continue;
-
-            for (int64_t p = p_start; p < p_end; ++p) {
-                const int64_t cell = p % r.cap;
-                float kv, vv;
-                if constexpr (I8) {
-                    const int64_t coff = cell * cs_code + (int64_t) hk * HD + d;
-                    const int64_t soff = cell * cs_scale + (int64_t) hk * (HD / 64) + (d >> 6);
-                    kv = __half2float(__float2half((float) q8.k[coff] * __half2float(reinterpret_cast<const __half*>(q8.ks)[soff])));
-                    vv = __half2float(__float2half((float) q8.v[coff] * __half2float(reinterpret_cast<const __half*>(q8.vs)[soff])));
-                } else {
-                    const int64_t off = cell * cs_f16 + (int64_t) hk * HD + d;
-                    kv = __half2float(kc[off]);
-                    vv = __half2float(vc[off]);
-                }
-#pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    if (g < gn) {
-                        const float dot = block_sum<HD>(qv[g] * kv, rsmem) * scale_log2;
-                        const float mn = fmaxf(m[g], dot);
-                        const float alpha = m[g] == kNeg ? 0.0f : exp2f(m[g] - mn);
-                        const float w = exp2f(dot - mn);
-                        l[g] = fmaf(l[g], alpha, w);
-                        a[g] = fmaf(a[g], alpha, w * vv);
-                        m[g] = mn;
-                    }
-                }
-            }
-        }
-
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            if (g < gn) {
-                float* pb = part + (((int64_t) row * n_head + (h0 + g0 + g)) * gx + b) * (HD + 2);
-                if (d == 0) {
-                    pb[0] = m[g];
-                    pb[1] = l[g];
-                }
-                pb[2 + d] = a[g];
-            }
-        }
-    }
-}
-
-template <int HD>
-__global__ __launch_bounds__(HD) void gqa_window_merge_kernel(const float* __restrict__ part, int n_head, int gx,
-                                                              float* __restrict__ out, uint16_t* __restrict__ out16,
-                                                              const WinSegs segs) {
-    const int h = (int) blockIdx.x;
-    const int row = (int) blockIdx.y;
-    const int d = (int) threadIdx.x;
-    const int k = seg_of(segs.row0, segs.n, row);
-    const int t = row - segs.row0[k];
-    const WinRange r = segs.r[k];
-    const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
-    const int64_t base = row_base(r, row_pos0(r));
-    const int64_t chunks = (row_hi(r, t) + kChunk - 1) / kChunk - base;
-    const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
-
-    float m = kNeg;
-    for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
-    float l = 0.0f, a = 0.0f;
-    for (int b = 0; b < used; ++b) {
-        const float* pb = p + (int64_t) b * (HD + 2);
-        const float w = exp2f(pb[0] - m);
-        l = fmaf(pb[1], w, l);
-        a = fmaf(pb[2 + d], w, a);
-    }
-    const float o = l > 0.0f ? (a / l) : 0.0f;
-    const int64_t i = ((int64_t) row * n_head + h) * HD + d;
-    if (out) out[i] = o;
-    if (out16) {
-        const __hip_bfloat16 bf = __float2bfloat16(o);
-        out16[i] = *reinterpret_cast<const uint16_t*>(&bf);
-    }
-}
-
-int decode_splits(int64_t n_chunks) { return (int) std::max<int64_t>(1, std::min<int64_t>(kDecSplits, n_chunks)); }
-
-void check(const char* what) {
-    const hipError_t e = hipGetLastError();
-    if (e != hipSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, hipGetErrorString(e));
-        std::exit(1);
-    }
-}
-
-template <int HD>
-void launch_win_segs(const float* q, int n_head, int n_kv, const WinSegs& segs, float* scratch, int n_chunks, float* out,
-                     hipStream_t s, bool wide, uint16_t* out16) {
-    const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
-    const int total_rows = segs.row0[segs.n];
-    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
-    const bool i8 = segs.q8[0].k != nullptr;
-    const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_rows);
-    if (i8) {
-        gqa_window_split_kernel<HD, true><<<grid, HD, 0, s>>>(q, n_head, n_kv, segs, gx, scale_log2, scratch);
+        for (int i = 0; i < 8; ++i) o[i] = (_Float16) ((float) (int8_t) ((i < 4 ? w.x : w.y) >> (8 * (i & 3))) * s);
+        return __builtin_bit_cast(uint4, o);
     } else {
-        gqa_window_split_kernel<HD, false><<<grid, HD, 0, s>>>(q, n_head, n_kv, segs, gx, scale_log2, scratch);
+        return *reinterpret_cast<const uint4*>(kv_head(f16, cs, cell, n_kv, h, HD) + 8 * c);
     }
-    check("gqa_window_attn_segs (split)");
-    gqa_window_merge_kernel<HD><<<dim3((unsigned) n_head, (unsigned) total_rows), HD, 0, s>>>(scratch, n_head, gx, out, out16, segs);
-    check("gqa_window_attn_segs (merge)");
+}
+
+template <int HD, bool I8, int N>
+__global__ void __launch_bounds__(kBlock) window_wmma_kernel(const float* q_all, int n_head, int n_kv, float scale, const WinSegs<N> segs,
+                                                             float* out_all, uint16_t* out16_all) {
+    constexpr int KS = HD / 16, kPieces = kKeys * (HD / 8) / kBlock;   // 8-value pieces of a tile a thread reads
+    __shared__ __attribute__((aligned(16))) uint4 ks[kKeys][HD / 8];    // [key][dims / 8]
+    __shared__ __attribute__((aligned(16))) _Float16 vs[NK][HD][16];    // [keys / 16][dim][key % 16]
+    int si = 0;
+    while (si + 1 < segs.n && (int) blockIdx.y >= segs.s[si + 1].block0) ++si;
+    const WinSeg g = segs.s[si];
+    const int G = n_head / n_kv, h = blockIdx.x, first = ((int) blockIdx.y - g.block0) * kRows, rows = g.T * G;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, r = lane & 15, hk = lane >> 4;
+    const int p0 = g.pos_dev ? *g.pos_dev : g.pos0;
+    // this lane's row (a position's heads side by side) and the keys it sees, [lo, hi)
+    const int rr = first + wave * 16 + r;
+    const bool ok = rr < rows, work = first + wave * 16 < rows;
+    const int rs = ok ? rr : rows - 1, t = rs / G, head = h * G + rs % G;
+    const int lo = max(g.min_pos, (g.block ? p0 : p0 + t) - g.window + 1), hi = g.causal ? p0 + t + 1 : p0 + g.tail;
+    // the block's: its first row's start to its last row's end
+    const int tl = min(first + kRows, rows) - 1;
+    const int kmin = max(g.min_pos, (g.block ? p0 : p0 + first / G) - g.window + 1), kend = g.causal ? p0 + tl / G + 1 : p0 + g.tail;
+    const int t0 = kmin / kKeys, t1 = (kend - 1) / kKeys;
+    uint4 kq[kPieces], vq[kPieces];   // the next tile: a thread's pieces of its keys and values (outside the window: zeros)
+    const auto load = [&](int tile) {
+#pragma unroll
+        for (int i = 0; i < kPieces; ++i) {
+            const int x = tid + i * kBlock, key = tile * kKeys + x / (HD / 8), c = x % (HD / 8);
+            if (key < kmin || key >= kend) {
+                kq[i] = vq[i] = uint4{0, 0, 0, 0};
+                continue;
+            }
+            const int64_t cell = (uint32_t) key % (uint32_t) g.cap;
+            kq[i] = kv_piece<HD, I8>(g.kc, g.q8.k, g.q8.ks, g.q8.cs, cell, n_kv, h, c);
+            vq[i] = kv_piece<HD, I8>(g.vc, g.q8.v, g.q8.vs, g.q8.cs, cell, n_kv, h, c);
+        }
+    };
+    const auto store = [&] {
+#pragma unroll
+        for (int i = 0; i < kPieces; ++i) {
+            const int x = tid + i * kBlock, key = x / (HD / 8), c = x % (HD / 8);
+            ks[key][c] = kq[i];
+            const hf8 v = __builtin_bit_cast(hf8, vq[i]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vs[key >> 4][c * 8 + j][key & 15] = v[j];
+        }
+    };
+    const size_t at = ((size_t) (g.row0 + t) * n_head + head) * HD + hk * 8;
+    uint4 qf[KS];
+#pragma unroll
+    for (int s = 0; s < KS; ++s) {
+        const float4 q0 = *reinterpret_cast<const float4*>(q_all + at + s * 16), q1 = *reinterpret_cast<const float4*>(q_all + at + s * 16 + 4);
+        qf[s] = to_h8({q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w});
+    }
+    ff8 o[KS];   // dims s * 16 + hk * 8 .. + 7
+#pragma unroll
+    for (int s = 0; s < KS; ++s) o[s] = ff8{0, 0, 0, 0, 0, 0, 0, 0};
+    float m = -INFINITY, l = 0.f;
+    load(t0);
+    for (int tile = t0; tile <= t1; ++tile) {
+        __syncthreads();
+        store();
+        __syncthreads();
+        if (tile < t1) load(tile + 1);
+        if (!work) continue;
+        float v[NK][8], mx = -INFINITY;
+#pragma unroll
+        for (int kb = 0; kb < NK; ++kb) {
+            ff8 s = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int d = 0; d < KS; ++d) s = mma(ks[kb * 16 + r][d * 2 + hk], qf[d], s);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int key = tile * kKeys + kb * 16 + hk * 8 + j;
+                v[kb][j] = key < lo || key >= hi ? -INFINITY : s[j] * scale;
+                mx = fmaxf(mx, v[kb][j]);
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor(mx, 16));
+        const float mn = fmaxf(m, mx), corr = mn == -INFINITY ? 1.f : exp2f(m - mn);
+        float sum = 0.f;
+        uint4 p[NK];
+#pragma unroll
+        for (int kb = 0; kb < NK; ++kb) {
+            float e[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                e[j] = v[kb][j] == -INFINITY ? 0.f : exp2f(v[kb][j] - mn);
+                sum += e[j];
+            }
+            p[kb] = to_h8(e);
+        }
+        l = l * corr + sum;
+        m = mn;
+        if (__ballot(corr != 1.f))   // a row's maximum moved
+#pragma unroll
+            for (int d = 0; d < KS; ++d) o[d] *= corr;
+#pragma unroll
+        for (int kb = 0; kb < NK; ++kb)
+#pragma unroll
+            for (int d = 0; d < KS; ++d) o[d] = mma(*reinterpret_cast<const uint4*>(&vs[kb][d * 16 + r][hk * 8]), p[kb], o[d]);
+    }
+    if (!work) return;
+    const float inv = 1.f / (l + __shfl_xor(l, 16));
+    if (!ok) return;
+#pragma unroll
+    for (int d = 0; d < KS; ++d)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float y = o[d][j] * inv;
+            if (out_all) out_all[at + d * 16 + j] = y;
+            if (out16_all) reinterpret_cast<__nv_bfloat16*>(out16_all)[at + d * 16 + j] = __float2bfloat16(y);
+        }
+}
+
+[[noreturn]] void refuse(const char* what) {
+    log::error("basalt", "gqa_window_attn: %s", what);
+    std::exit(1);
+}
+
+template <int HD, int N>
+void launch(const float* q, int n_head, int n_kv, const GqaWindowSeg* segs, int n_seg, float* out, uint16_t* out16, cudaStream_t s) {
+    WinSegs<N> d;
+    d.n = n_seg;
+    int row = 0, blocks = 0;
+    for (int k = 0; k < n_seg; ++k) {
+        const GqaWindowSeg& g = segs[k];
+        WinSeg& w = d.s[k];
+        w.kc = g.k_cache, w.vc = g.v_cache, w.q8 = g.q8, w.pos_dev = g.pos_dev;
+        w.cap = g.cap;
+        w.pos0 = (int) g.pos0;
+        w.T = g.T;
+        w.tail = g.pos_dev ? g.T : (int) (g.hi - g.pos0);
+        w.window = (int) std::min<int64_t>(g.window, 1 << 30);
+        w.min_pos = (int) g.min_pos;
+        w.causal = g.causal, w.block = g.block && !g.causal;
+        w.row0 = row, w.block0 = blocks;
+        row += g.T;
+        blocks += (g.T * (n_head / n_kv) + kRows - 1) / kRows;
+    }
+    const dim3 grid((unsigned) n_kv, (unsigned) blocks);
+    const float scale = 1.4426950408889634f / sqrtf((float) HD);
+    if (segs[0].q8.k) window_wmma_kernel<HD, true, N><<<grid, kBlock, 0, s>>>(q, n_head, n_kv, scale, d, out, out16);
+    else window_wmma_kernel<HD, false, N><<<grid, kBlock, 0, s>>>(q, n_head, n_kv, scale, d, out, out16);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) refuse(cudaGetErrorString(e));
 }
 
 }  // namespace
 
-size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_dim) {
-    const int64_t chunks = (max_cells + kChunk - 1) / kChunk + 1;
-    return (size_t) T * n_head * decode_splits(chunks) * (head_dim + 2);
-}
-
+size_t gqa_decode_scratch_floats(int64_t, int, int, int) { return 16; }   // one pass: nothing is kept between kernels
 void gqa_warmup() {}
 
-void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
-                     int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block, KvInt8 q8, int64_t min_pos) {
-    GqaWindowSeg seg;
-    seg.k_cache = k_cache;
-    seg.v_cache = v_cache;
-    seg.pos0 = pos0;
-    seg.T = T;
-    seg.hi = hi;
-    seg.window = window;
-    seg.cap = cap;
-    seg.block = block;
-    seg.q8 = q8;
-    seg.min_pos = min_pos;
-    gqa_window_attn_segs(q, n_head, n_kv, head_dim, &seg, 1, scratch, scratch_cells, out, stream, false, nullptr);
-}
-
-void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
-                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16) {
-    if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > kGqaMaxGroup ||
-        (head_dim != 128 && head_dim != 256) || !q || !scratch || (!out && !out16)) {
-        basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
-        std::exit(1);
-    }
-    const int n_chunks = (int) ((scratch_cells + kChunk - 1) / kChunk) + 1;
-    WinSegs d;
-    d.n = n_seg;
+void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg, float*, int64_t,
+                          float* out, void* stream, bool, uint16_t* out16) {
+    if (n_seg < 1 || n_seg > kWindowSegsMax || n_kv < 1 || n_head % n_kv || n_head / n_kv > kGqaMaxGroup ||
+        (head_dim != 128 && head_dim != 256))
+        refuse("invalid arguments");
     for (int k = 0; k < n_seg; ++k) {
         const GqaWindowSeg& g = segs[k];
-        if (g.T < 1 || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||
-            g.min_pos > g.pos0 || g.q8.fp4 || g.q8.k8v5 || (g.q8.k != nullptr) != (segs[0].q8.k != nullptr)) {
-            basalt::log::error("basalt", "gqa_window_attn_segs: invalid segment");
-            std::exit(1);
-        }
-        d.row0[k + 1] = d.row0[k] + g.T;
-        d.kc[k] = reinterpret_cast<const __half*>(g.k_cache);
-        d.vc[k] = reinterpret_cast<const __half*>(g.v_cache);
-        d.q8[k] = g.q8;
-        WinRange& r = d.r[k];
-        r.pos0 = g.pos0;
-        r.hi = g.pos_dev ? g.T : g.hi;
-        r.window = g.window;
-        r.cap = g.cap;
-        r.min_pos = g.min_pos;
-        r.causal = g.causal ? 1 : 0;
-        r.block = g.block && !g.causal ? 1 : 0;
-        r.pos_dev = g.pos_dev;
-        const int64_t lo = g.pos_dev ? 0 : std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
-        r.base = (int) (lo / kChunk);
-        const int used = g.pos_dev ? n_chunks : (int) ((g.hi + kChunk - 1) / kChunk) - r.base;
-        if (used > n_chunks) {
-            basalt::log::error("basalt", "gqa_window_attn_segs: the window passes its scratch");
-            std::exit(1);
-        }
+        if (g.T < 1 || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.cap > INT32_MAX || (!g.pos_dev && g.hi < g.pos0 + g.T) ||
+            g.hi > (1 << 30) || g.min_pos < 0 || g.min_pos > g.pos0 || (g.q8.k != nullptr) != (segs[0].q8.k != nullptr))
+            refuse("invalid segment");
+        if (g.q8.k && (g.q8.fp4 || g.q8.k8v5)) refuse("an NVFP4 or K8V5 cache has no HIP kernel");
     }
-    const hipStream_t s = static_cast<hipStream_t>(stream);
-    if (head_dim == 128) launch_win_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, s, wide, out16);
-    else launch_win_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, s, wide, out16);
+    const auto run = [&]<int HD>() {
+        // the segments travel in the launch's arguments: the shortest table that holds them
+        const cudaStream_t s = (cudaStream_t) stream;
+        if (n_seg == 1) launch<HD, 1>(q, n_head, n_kv, segs, n_seg, out, out16, s);
+        else if (n_seg <= 8) launch<HD, 8>(q, n_head, n_kv, segs, n_seg, out, out16, s);
+        else launch<HD, kWindowSegsMax>(q, n_head, n_kv, segs, n_seg, out, out16, s);
+    };
+    if (head_dim == 128) run.template operator()<128>();
+    else run.template operator()<256>();
+}
+
+void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim, int64_t pos0,
+                     int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells, float* out, void* stream,
+                     bool block, KvInt8 q8, int64_t min_pos) {
+    GqaWindowSeg g;
+    g.k_cache = k_cache, g.v_cache = v_cache, g.pos0 = pos0, g.T = T, g.hi = hi, g.window = window, g.cap = cap;
+    g.block = block, g.q8 = q8, g.min_pos = min_pos;
+    gqa_window_attn_segs(q, n_head, n_kv, head_dim, &g, 1, scratch, scratch_cells, out, stream);
 }
 
 }  // namespace basalt::kernels
