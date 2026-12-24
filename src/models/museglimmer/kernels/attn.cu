@@ -86,7 +86,12 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
         const int64_t cell = key % c.cap;
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
         const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
+#if defined(BASALT_HIP)   // a load whose value nothing reads
+        const uint32_t v = *reinterpret_cast<const uint32_t*>((uintptr_t) a & ~(uintptr_t) 3);
+        asm volatile("" ::"v"(v));
+#else
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+#endif
     }
 }
 
@@ -203,9 +208,11 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
     const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
+#if !defined(BASALT_HIP)
     float pv[kMaxChunks];
 #pragma unroll
     for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * hd + d] : 0.f;
+#endif
     float m = -INFINITY;
     if (d < kMaxChunks && d < sp.chunks) {
         const float2 v = *reinterpret_cast<const float2*>(ml + 2 * d);
@@ -229,9 +236,20 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     }
     __syncthreads();
     float A = 0.f;
+#if defined(BASALT_HIP)   // mostly 17 chunks: read 8 at a time
+    for (int c0 = 0; c0 < sp.chunks; c0 += 8) {
+        float pv[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) pv[c] = part[(size_t) min(c0 + c, sp.chunks - 1) * hd + d];
+#pragma unroll
+        for (int c = 0; c < 8; ++c)
+            if (c0 + c < sp.chunks) A += pv[c] * wt[c0 + c];
+    }
+#else
 #pragma unroll
     for (int c = 0; c < kMaxChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
+#endif
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
     if (a.stq_suh) {
         const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));

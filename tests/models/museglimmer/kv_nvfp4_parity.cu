@@ -329,8 +329,13 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = window;
     a.kv_type = kt;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap, a.kv.cs = a.kv.vcs = stride;
-    const int64_t cells = std::min<int64_t>(cap, pos0 + rows);
+    [[maybe_unused]] const int64_t cells = std::min<int64_t>(cap, pos0 + rows);
+#if defined(BASALT_HIP)   // hip/attn_prompt_wmma.cu stages the chunk's keys in whole tiles of 32
+    const int64_t key0 = window > 0 ? std::max<int64_t>(0, pos0 - window + 1) : 0;
+    const size_t stage_bytes = (size_t) (((pos0 + rows - 1) / 32 - key0 / 32 + 1) * 32) * KV * HD * sizeof(__half);
+#else
     const size_t stage_bytes = (size_t) cells * KV * HD * sizeof(__half);
+#endif
     void *sk = nullptr, *sv = nullptr;
     ck(cudaMalloc(&sk, stage_bytes));
     ck(cudaMalloc(&sv, stage_bytes));

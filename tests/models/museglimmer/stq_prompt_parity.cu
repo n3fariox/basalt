@@ -359,6 +359,11 @@ int main(int argc, char** argv) {
     mg::StqPromptScratch sc;
     mg::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
 
+#if defined(BASALT_HIP)   // gfx12 has no FP8 matrix product: the FP16 mode is the build's one
+    test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
+    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
+    test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
+#else
     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
     test_all_rates(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
@@ -366,6 +371,7 @@ int main(int argc, char** argv) {
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
+#endif
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);

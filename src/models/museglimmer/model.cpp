@@ -155,6 +155,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_h_) cudaFreeHost(embd_h_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -223,8 +224,16 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
-    if (!p) {
+    const bool in_ram = kEmbeddingInRam && name == "token_embd";
+    void* p = nullptr;
+    if (in_ram) {
+        if (cudaMallocHost(&p, t->bytes) != cudaSuccess) {
+            cudaGetLastError();
+            err = "out of page-locked memory loading " + name;
+            return false;
+        }
+        embd_h_ = static_cast<uint8_t*>(p), embd_h_bytes_ = t->bytes;
+    } else if (!(p = device_buf(t->bytes))) {
         err = "out of device memory loading " + name;
         return false;
     }
@@ -232,13 +241,17 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
-    it.device = load_dev_;
+    if (in_ram) {
+        it.host = embd_h_;
+    } else {
+        it.dev = p;
+        it.device = load_dev_;
+    }
     reads.add(it);
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
-    weight_bytes_ += t->bytes;
+    if (!in_ram) weight_bytes_ += t->bytes;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
 }
@@ -484,10 +497,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
+    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections%s and head); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB,
-                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_,
-                      (unsigned long long) n_sess, kv_name(kv_));
+                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", embd_h_ ? "" : ", embedding",
+                      (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
 
@@ -614,6 +627,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
+        if (kEmbeddingInRam && !pack.mx8 && name == "token_embd.weight") continue;
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;

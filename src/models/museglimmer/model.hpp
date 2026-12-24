@@ -27,6 +27,13 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
+/// The token embedding stays in page-locked RAM, read by the kernel a row a token (3.7 KB): on a HIP build, whose cards
+/// share their 16 GiB with a desktop, its 0.7 GiB would push the prompt path's buffers out of VRAM.
+#if defined(BASALT_HIP)
+constexpr bool kEmbeddingInRam = true;
+#else
+constexpr bool kEmbeddingInRam = false;
+#endif
 
 /// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
 /// The neural block and the attention scratch keep their own widths.
@@ -101,6 +108,7 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    uint64_t host_embedding_bytes() const { return embd_h_bytes_; }
     int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
@@ -149,6 +157,8 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    uint8_t* embd_h_ = nullptr;   ///< the embedding table in page-locked RAM (kEmbeddingInRam)
+    uint64_t embd_h_bytes_ = 0;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card

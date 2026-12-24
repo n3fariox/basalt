@@ -62,6 +62,7 @@ __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, u
     return *(const uint32_t*) &w;
 }
 
+#if !defined(BASALT_HIP)   // HIP: the products are hip/stq_wmma.cuh's
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -105,6 +106,7 @@ template<int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 }
+#endif   // BASALT_HIP
 
 // Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64).
 template<int N>
@@ -251,6 +253,15 @@ __device__ __forceinline__ void split128_hi(float v, float* smax, __half* hi, fl
     // 32768 < 65504 (overflow-proof for FP16-accumulate MMA) while retaining 20 binary orders of normal FP16 range.
     const float s = live ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
     const size_t kt = (size_t) blk * 8u + (size_t) (tx >> 4);
+#if defined(BASALT_HIP)   // hip/stq_wmma.hpp: the same tiles, a tile's 16 inputs in order, rows padded to whole WMMA tiles
+    T = (T + 15) & ~15;
+    hi[(((size_t) m * (size_t) (n >> 4) + kt) * (size_t) T + (size_t) t) * 16u + (size_t) (tx & 15u)] = __float2half_rn(v * s);
+    if (tx == 0) {   // a power of two for an all-zero block too: the accumulators change units by ratios of these
+        inv[((size_t) m * (size_t) (n / kHad) + (size_t) blk) * (size_t) T + (size_t) t] =
+            live ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 1.f;
+    }
+    return;
+#endif
     const size_t p = (((size_t) m * (size_t) (n >> 4) + kt) * (size_t) T + (size_t) t) * 16u +
                      (size_t) frag_pos((int) (tx & 15u));
     hi[p] = __float2half_rn(v * s);
@@ -265,6 +276,10 @@ __device__ __forceinline__ void split128_hi(float v, float* smax, __half* hi, fl
 // 4 contiguous cache lines per K-block instead of 128 strided lines.
 __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, float* inv,
                                               int mat, int t, int M, int n, int blk, unsigned tx) {
+#if defined(BASALT_HIP)   // one layout for both paths
+    split128_hi(v, smax, hi, inv, mat, t, M, n, blk, tx);
+    return;
+#endif
     const int warp = tx >> 5, lane = tx & 31;
     float m = fabsf(v);
 #pragma unroll

@@ -6,6 +6,9 @@
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
+#if defined(BASALT_HIP)
+#include "models/museglimmer/kernels/hip/stq_wmma.hpp"
+#endif
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -23,6 +26,12 @@ namespace {
 
 namespace bk = basalt::kernels;
 using namespace stq_detail;
+
+#if defined(BASALT_HIP)
+constexpr bool kPairAnyRates = true;   // launch_rows splits a mixed-rate pair itself
+#else
+constexpr bool kPairAnyRates = false;
+#endif
 
 void check_cuda(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -42,6 +51,9 @@ struct Carve {
 };
 
 void carve_decode(Carve& c, StqDecodeScratch& s, int rows, int64_t max_k, int64_t max_out) {
+#if defined(BASALT_HIP)
+    rows = pad_rows(rows);
+#endif
     s.max_rows = rows;
     s.max_k = max_k;
     s.max_out = max_out;
@@ -51,6 +63,9 @@ void carve_decode(Carve& c, StqDecodeScratch& s, int rows, int64_t max_k, int64_
 }
 
 void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_t max_f) {
+#if defined(BASALT_HIP)
+    rows = pad_rows(rows);
+#endif
     s.max_rows = rows;
     s.max_e = max_e;
     s.max_f = max_f;
@@ -72,11 +87,12 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     s.hi_down = pool ? reinterpret_cast<uint16_t*>(pool + hi_down_off) : nullptr;
     s.attn_pool_bytes = pool_bytes;
     s.mlp_pool_bytes = pool_bytes;
-    s.inv_in = c.take<float>(2u * (size_t) rows * (size_t) (max_e / kHad));
-    s.inv_down = c.take<float>((size_t) rows * (size_t) (max_f / kHad));
+    s.inv_in = c.take<float>(StqPromptScratch::kInvTables * 2u * (size_t) rows * (size_t) (max_e / kHad));
+    s.inv_down = c.take<float>(StqPromptScratch::kInvTables * (size_t) rows * (size_t) (max_f / kHad));
     s.u_gu = c.take<float>(2u * (size_t) rows * (size_t) StqPromptScratch::kStripRows);
 }
 
+#if !defined(BASALT_HIP)
 // Compile-time vs runtime PAIR1 decoder policies so one stage body serves static (hot rates) and dynamic rates; the
 // dynamic policy resolves the rate and decode parameters per matrix (m = 0: w0, m = 1: w1) of a dual launch.
 template<int N>
@@ -105,6 +121,8 @@ struct DynDecodePolicy {
     }
 };
 
+#endif   // BASALT_HIP
+
 // ---- Stage 1: input Hadamard-128 + per-128-block FP16 scaling (single matrix or dual gate+up) ------------------------
 
 __device__ __forceinline__ void dense_in_stage(unsigned bx, unsigned by, unsigned tx, float* sm, float* smax,
@@ -130,6 +148,7 @@ __global__ void __launch_bounds__(kHad) stq_dense_in_kernel(const void* x, bool 
     dense_in_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, x, x_bf16, suh0, suh1, hi, inv, K, T);
 }
 
+#if !defined(BASALT_HIP)
 // ---- Stage 2a: unified T = 1..8 band-pair (32 outputs/block, 2-stage cp.async.cg, 1 mma/band/tile, all-reg accum) ----
 
 template<class Policy>
@@ -240,6 +259,8 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(Dens
     t8_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, part, wsmem);
 }
 
+#endif   // BASALT_HIP
+
 // ---- Stage 3: output Hadamard-128 * svh (Store, SwiGLU, or fused SwiGLU + down input Hadamard/scale) -----------------
 
 __device__ __forceinline__ void dense_out_stage(unsigned bx, unsigned by, unsigned tx, float* sm,
@@ -286,6 +307,25 @@ __global__ void __launch_bounds__(kHad) stq_dense_swiglu_kernel(const float* ug,
                        down_hi, down_inv, rows);
 }
 
+#if defined(BASALT_HIP)
+void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
+    StqRowsArgs r;
+    r.w[0] = a.w0, r.w[1] = a.w1;
+    r.hi = reinterpret_cast<const _Float16*>(a.hi), r.inv = a.inv, r.out = a.out;
+    r.ld_y = a.rows, r.K = a.K, r.T = a.T, r.rows = a.rows;
+    if (a.n_mat == 2 && a.n != a.n1) {   // a mixed-rate pair: a launch a matrix
+        launch_stq_rows(r, a.n, false, st);
+        r.w[0] = a.w1;
+        r.hi += (size_t) pad_rows(a.T) * a.K, r.inv += (size_t) pad_rows(a.T) * (a.K / kHad);
+        r.out += (size_t) a.T * a.rows;
+        launch_stq_rows(r, a.n1, false, st);
+    } else {
+        r.n_mat = a.n_mat;
+        launch_stq_rows(r, a.n, false, st);
+    }
+    check_cuda("stq_rows");
+}
+#else
 template<class Kernel>
 void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const DenseRowsArgs& a) {
     // Sub-wave grids (< 1 full wave = sm_count * 6 blk/SM, e.g. ffn_down/attn_o = 208, attn_qgkv = 272 on 70 SMs)
@@ -335,6 +375,8 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
     }
     check_cuda("stq_dense_rows");
 }
+
+#endif   // BASALT_HIP
 
 void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
     if (!m.trellis || !m.suh || !m.svh) throw std::invalid_argument("stq_dense: null matrix pointer");
@@ -399,8 +441,10 @@ void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t 
 
 void stq_dense_prepare_device() {
     // Decode kernels use <= 17 KiB static SMEM; cache current device SM count and configure MXFP8 prompt SMEM before capture.
+#if !defined(BASALT_HIP)
     (void) current_device_sm_count();
     stq_prompt_mxfp8_prepare_device();
+#endif
 }
 
 void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int T,
@@ -434,7 +478,7 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
     float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
     // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
     // across buckets, one launch per matrix.
-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
+    if (kPairAnyRates || gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
         launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
     } else {
         launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
@@ -464,7 +508,7 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
     float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
     // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
     // across buckets, one launch per matrix.
-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
+    if (kPairAnyRates || gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
         launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
     } else {
         launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
