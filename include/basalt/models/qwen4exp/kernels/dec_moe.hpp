@@ -92,24 +92,6 @@ struct DmRouteArgs {
 int dec_moe_route_blocks(int n_tok, int n_embd);
 void dec_moe_route(const DmRouteArgs& a, void* stream);
 
-/// The router's product with the shared expert's gate row (bf16_gemv_fp32_mmvf_pair), the pick (native_router_multi) and
-/// dec_moe_route as one launch, the same bits: the last block of the product to finish does the pick and the plan.
-struct DecRouterArgs {
-    DmRouteArgs route;                    ///< `ids` as below, `x` also the product's input
-    const uint16_t* w_router = nullptr;   ///< device: BF16, n_expert rows
-    const uint16_t* w_gate = nullptr;     ///< device: BF16, the shared expert's gate row
-    float* logits = nullptr;              ///< device: n_tok * n_expert
-    float* gate = nullptr;                ///< device: n_tok
-    int32_t* ids = nullptr;               ///< device: n_tok * k
-    float* weights = nullptr;             ///< device: n_tok * k
-    bool norm = true;
-    bool gate_value = false;              ///< `gate` as the sigmoid's value (dec_moe_combine's shared_gate) instead of its input
-};
-/// Whether dec_router_plan covers the launch: one GPU's plan and ring in mode 0, at most 32 entries (one warp plans
-/// them; more entries plan faster in dec_moe_route).
-bool dec_router_plan_ok(const DmRouteArgs& a);
-void dec_router_plan(const DecRouterArgs& p, void* stream);
-
 /// DEC_GLUE & 1: CUDA0's grouped gate/up, SwiGLU and down launches (native_expert_grouped's DEC_GU2=2
 /// chain, the same bits) with the route's VRAM plan built inside the gate/up launch: every block groups the entries
 /// itself (dm_route_kernel's grouping) from `ids` and `ptab`, block (0, 0) also writes the plan's VRAM part for the

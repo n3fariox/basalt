@@ -373,48 +373,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.ffn_width()));
-    // dm: the route launch's arguments (the tiers, CUDA0's plan, the q8_1 rows and the ring)
-    auto route_args = [&] {
-        DmRouteArgs ra;
-        ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
-        ra.n_expert = (int) g.n_expert; ra.layer = (int) l;
-        ra.res0 = v_.dm_->res0 + l * g.n_expert;
-        ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
-        ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
-        ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
-        const int64_t r = l - v_.lb_;
-        ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
-        ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
-        ra.xh = v_.dm_->ptile;
-        if (ra.xh) ra.xh_m = v_.dm_->m_xh + (size_t) r * v_.dm_->xh_stride;
-        ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
-        ra.n_x = (int) v_.dm_->xp.size();
-        for (int q = 0; q < ra.n_x; ++q) {
-            const DecMoe::XPeer& x = v_.dm_->xp[(size_t) q];
-            ra.xres[q] = x.res + l * g.n_expert;
-            ra.xring_m[q] = x.m_ring + r;
-            ra.xseq_m[q] = x.m_w;
-        }
-        ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
-        ra.stats = v_.dm_->wstat;
-        ra.peer_cap = 0;
-        ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
-        return ra;
-    };
-    // one GPU: the product, the pick and the route as one launch
-    const bool router_fused = !routed && router_multi && dm && sh_pair && !sh_fork && !glue_on && !pk_ring &&
-                              v_.route_prior_ <= 0.0f && v_.route_tail_skip_ <= 0 &&
-                              basalt::core::exp_flag("router_fused", 2) != 0 && dec_router_plan_ok(route_args());
     if (routed) {
-    } else if (router_fused) {
-        DecRouterArgs ra;
-        ra.route = route_args();
-        ra.w_router = (const uint16_t*) w_router->data; ra.w_gate = (const uint16_t*) w_gi->data;
-        ra.logits = v_.logits_; ra.gate = v_.sh_g_; ra.ids = v_.ids_; ra.weights = v_.w_; ra.norm = g.norm_topk;
-        // the read wrote the shared expert's q8_1 rows: the launch also finishes its gate, which post's combine applies
-        ra.gate_value = sh_read = read1_xq != nullptr && basalt::core::exp_flag("router_fused", 2) >= 2;
-        try { dec_router_plan(ra, cs); }
-        catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
@@ -457,14 +416,36 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
     }
-    if (router_fused) {
-    } else if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
-        DmRouteArgs ra = route_args();
+    if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
+        DmRouteArgs ra;
+        ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
+        ra.n_expert = (int) g.n_expert; ra.layer = (int) l;
+        ra.res0 = v_.dm_->res0 + l * g.n_expert;
+        ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
+        ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
+        ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
+        const int64_t r = l - v_.lb_;
+        ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
+        ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
+        ra.xh = v_.dm_->ptile;
+        if (ra.xh) ra.xh_m = v_.dm_->m_xh + (size_t) r * v_.dm_->xh_stride;
+        ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
+        ra.n_x = (int) v_.dm_->xp.size();
+        for (int q = 0; q < ra.n_x; ++q) {
+            const DecMoe::XPeer& x = v_.dm_->xp[(size_t) q];
+            ra.xres[q] = x.res + l * g.n_expert;
+            ra.xring_m[q] = x.m_ring + r;
+            ra.xseq_m[q] = x.m_w;
+        }
+        ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
+        ra.stats = v_.dm_->wstat;
+        ra.peer_cap = 0;
+        ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
             glue_ring.mode = 2; glue_ring.kinds = true;
-            glue_ring.pub_ctr = v_.dm_->pub + 4 * (l - v_.lb_); glue_ring.pub_target = hc_fused_pub_arrivals();
+            glue_ring.pub_ctr = v_.dm_->pub + 4 * r; glue_ring.pub_target = hc_fused_pub_arrivals();
             ring_fork = false;
         } else if (pk_ring) {   // the ring beside, CUDA0's plan and rows here
             cudaEventRecord(v_.ev_ring_, cs);
@@ -513,8 +494,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read)
-                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.ffn_width(), sh_stream,
-                                         sh_fork ? v_.sh_hi2_ : nullptr,
+                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.ffn_width(), sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
             else
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,

@@ -191,9 +191,7 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
         if (shared_tiles(n_tok)) native_i8row_mmvq_tiles_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
         else native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
-    } else if (!(stream2 == nullptr && nw.gate_type == 8 && nw.up_type == 8 &&   // as shared_expert_multi
-                 native_q8_0_mmvq_pair(nw.gate_data, gate, (int) n_ff, nw.up_data, up, (int) n_ff, nw.q8_1, (int) n_embd,
-                                       n_tok, stream))) {
+    } else {
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (stream2 != nullptr) {
         native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);

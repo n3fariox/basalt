@@ -184,7 +184,6 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu
     src/models/qwen4exp/kernels/native_gdn.cu
     src/models/qwen4exp/kernels/native_gr_postops.cu
     src/models/qwen4exp/kernels/native_router.cu
-    src/models/qwen4exp/kernels/router_plan.cu
     src/models/qwen4exp/kernels/native_gdn_preprocess.cu
     src/models/qwen4exp/kernels/native_qsa.cu
     src/models/qwen4exp/kernels/native_rope.cu
