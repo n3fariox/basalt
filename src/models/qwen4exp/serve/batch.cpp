@@ -99,7 +99,7 @@ bool Engine::round_begin(int running, std::string& e) {
             Host::mark(Host::kAdaptJoin);
         }
         {
-            if (xq_stage != 0) {
+            const auto advance = [&] {
                 const int was = xq_stage;
                 ok = xq_advance(true);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
@@ -120,13 +120,19 @@ bool Engine::round_begin(int running, std::string& e) {
                     }
                 }
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
+            };
+            const bool simple = xq_stage == 2 && xq_simple();
+            if (xq_stage != 0) advance();
+            // a round without evictions to copy out goes straight to its incoming copies, so its experts serve from the
+            // next window on, and the next round starts in the step that lands it
+            if (ok && xq_stage == 0 && (!acted || simple) && ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
                 ba_noplace += xq_noplace - np0;
                 ++ba_rounds;
                 acted = true;
+                if (ok && xq_stage == 1 && xq_simple()) advance();
             }
         }
         std::string perr;

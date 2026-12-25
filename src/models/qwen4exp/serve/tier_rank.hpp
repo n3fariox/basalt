@@ -112,6 +112,40 @@ public:
         return ranked >= saturation;
     }
 
+    // The layers of one group (`groups[l]`: blobs of one size, so a slot of one takes an expert of another) ranked
+    // together, without peers: `across`'s main pairs of each group, the largest gains of all groups first.
+    bool by_group(const SwapRankInput& input, std::span<const int32_t> groups, size_t cap, size_t saturation,
+                  std::vector<Swap>& swaps) {
+        swaps.clear();
+        const int32_t n_groups = groups.empty() ? 0 : *std::max_element(groups.begin(), groups.end()) + 1;
+        const size_t most = std::max(cap, saturation);
+        for (int32_t g = 0; g < n_groups; ++g) {
+            cand_.clear();
+            vict_.clear();
+            for (int32_t l = 0; l < input.layers; ++l) {
+                if (groups[(size_t) l] != g) continue;
+                const size_t off = (size_t) l * input.experts;
+                for (int32_t e = 0; e < input.experts; ++e) {
+                    const size_t i = off + e;
+                    if (input.reserved(i)) continue;
+                    const float u = input.usage[i];
+                    if (input.res[i] >= 0) vict_.push_back({u, input.profile[i], l, e});
+                    else if (u >= 1.5f) cand_.push_back({u, input.profile[i], l, e});
+                }
+            }
+            const size_t pairs = std::min({cand_.size(), vict_.size(), most});
+            sort_prefix(cand_, pairs, better);
+            sort_prefix(vict_, pairs, worse);
+            for (size_t k = 0; k < pairs && cand_[k].usage >= vict_[k].usage + 1.5f; ++k)
+                swaps.push_back({cand_[k].usage - vict_[k].usage, cand_[k].layer, cand_[k].expert, vict_[k].expert,
+                                 vict_[k].layer});
+        }
+        std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+        const bool saturated = swaps.size() >= saturation;
+        if (swaps.size() > cap) swaps.resize(cap);
+        return saturated;
+    }
+
     bool by_layer(const SwapRankInput& input, float promote_load, size_t cap, size_t saturation,
                   std::vector<Swap>& swaps) {
         swaps.clear();

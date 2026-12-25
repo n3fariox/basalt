@@ -190,6 +190,40 @@ void randomize(Fixture& f, std::mt19937& rng, unsigned kind, unsigned resident_p
     }
 }
 
+// The grouped ranking against the original one run on each group's layers alone, merged by gain.
+bool group_checks(std::mt19937& rng) {
+    SwapRanker ranker;
+    std::vector<Swap> got;
+    for (unsigned n = 0; n < 96; ++n) {
+        Fixture f(n % 3 == 0 ? kLayers : 1 + (int) (rng() % 9), n % 3 == 0 ? kExperts : 1 + (int) (rng() % 41));
+        randomize(f, rng, n, 5 + rng() % 90, false);
+        std::vector<int32_t> groups((size_t) f.layers);
+        for (int32_t& g : groups) g = (int32_t) (rng() % 3);
+        std::vector<Swap> want;
+        for (int32_t g = 0; g < 3; ++g) {
+            Fixture only = f;
+            only.protected_experts.resize(f.usage.size(), 0);
+            for (size_t i = 0; i < f.usage.size(); ++i)
+                if (groups[i / (size_t) f.experts] != g) only.protected_experts[i] = 1;
+            std::vector<Swap> part;
+            legacy_global(only.input(), part);
+            want.insert(want.end(), part.begin(), part.end());
+        }
+        std::stable_sort(want.begin(), want.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+        const size_t all = want.size(), cap = n % 2 == 0 ? all + 1 : all / 2, saturation = all / 2 + 1;
+        const bool full = ranker.by_group(f.input(), groups, cap, saturation, got);
+        if (want.size() > cap) want.resize(cap);
+        bool ok = full == (all >= saturation) && got.size() == want.size();
+        for (size_t k = 0; ok && k < got.size(); ++k)
+            ok = same(got[k], want[k]) && groups[(size_t) got[k].layer] == groups[(size_t) got[k].lout];
+        if (!ok) {
+            std::printf("FAIL grouped ranking, table %u: %zu swaps, %zu expected\n", n, got.size(), want.size());
+            return false;
+        }
+    }
+    return ranker.by_group(Fixture(0, 0).input(), {}, 96, 192, got) == false && got.empty();
+}
+
 void benchmark(const std::vector<Fixture>& tables) {
     using Clock = std::chrono::steady_clock;
     constexpr int passes = 8;
@@ -266,6 +300,7 @@ int main() {
     if (!compare.check(boundary, "representable neighbors at the exact gain threshold", 4)) return 1;
 
     std::mt19937 rng(0x701ace);
+    if (!group_checks(rng)) return 1;
     std::vector<Fixture> bench_tables;
     for (unsigned i = 0; i < 256; ++i) {
         Fixture f(i % 2 == 0 ? kLayers : 1 + (int) (rng() % 9), i % 2 == 0 ? kExperts : 1 + (int) (rng() % 41));

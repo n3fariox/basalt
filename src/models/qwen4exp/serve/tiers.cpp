@@ -194,6 +194,7 @@ SwapRankInput Engine::rank_input() {
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                            std::vector<Swap>& swaps) {
     if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
+    if (!xq_groups.empty()) return swap_ranker_.by_group(input, xq_groups, cap, saturation, swaps);
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
 
@@ -323,6 +324,12 @@ bool Engine::adapt() {
     }
     for (float& v : drive.d.usage) v *= o.adapt_decay;
     return true;
+}
+
+// Every victim of the round has its RAM copy already and no peer is involved: nothing has to land before the incoming
+// experts can be copied over the victims.
+bool Engine::xq_simple() const {
+    return !peer.valid() && std::none_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.xchg || x.p2p || x.promo; });
 }
 
 void Engine::xq_settle() {
@@ -695,6 +702,19 @@ int Engine::init_tiers() {
     for (int64_t l = 1; xq_across && l < g.n_layers; ++l)
         xq_across = !basalt::kernels::cpu::expert_layout().has_per_expert(l) &&
                     basalt::kernels::cpu::expert_layout().blob_bytes(l) == basalt::kernels::cpu::expert_layout().blob_bytes(0);
+
+    // layers of several blob sizes: those of one size rank together (a slot then takes any of their experts)
+    xq_groups.clear();
+    if (!xq_across && !peer.valid() && xpeers.empty() && !multi_gpu) {
+        std::vector<uint64_t> sizes;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (basalt::kernels::cpu::expert_layout().has_per_expert(l)) { xq_groups.clear(); break; }
+            const uint64_t b = basalt::kernels::cpu::expert_layout().blob_bytes(l);
+            size_t k = (size_t) (std::find(sizes.begin(), sizes.end(), b) - sizes.begin());
+            if (k == sizes.size()) sizes.push_back(b);
+            xq_groups.push_back((int32_t) k);
+        }
+    }
 
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap

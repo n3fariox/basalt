@@ -323,6 +323,8 @@ private:
     struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
     bool peer_excl{};
     bool xq_across{};
+    std::vector<int32_t> xq_groups{};   // per layer: its group of layers with blobs of one size (empty: rank by layer)
+    bool xq_simple() const;   // the round in flight has no eviction to copy out and no peer
     std::vector<XSwap> xq{};
     int xq_stage{};
     bool xq_saturated{};
