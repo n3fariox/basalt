@@ -188,7 +188,17 @@ void Engine::apply_pending(bool wait, bool exchanges) {
 
 SwapRankInput Engine::rank_input() {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
+    std::span<const uint8_t> kept = loan_return_.state.protected_experts;
+    // The few victims without a RAM copy would each hold their whole round back by a window (xq_simple): only one round
+    // in kCopyOutEvery takes them.
+    if ((!xq_groups.empty() || xq_across) && !peer.valid() && src.complement_ready() && ba_rounds % kCopyOutEvery != 0) {
+        xq_kept_.assign(host_res.size(), 0);
+        std::copy(kept.begin(), kept.end(), xq_kept_.begin());
+        for (size_t i = 0; i < host_res.size(); ++i)
+            if (host_res[i] >= 0 && !src.has_resident((int64_t) i / g.n_expert, (int64_t) i % g.n_expert)) xq_kept_[i] = 1;
+        kept = xq_kept_;
+    }
+    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, kept};
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,

@@ -324,6 +324,8 @@ private:
     bool peer_excl{};
     bool xq_across{};
     std::vector<int32_t> xq_groups{};   // per layer: its group of layers with blobs of one size (empty: rank by layer)
+    static constexpr int64_t kCopyOutEvery = 32;
+    std::vector<uint8_t> xq_kept_{};   // rank_input: the experts a round leaves where they are
     bool xq_simple() const;   // the round in flight has no eviction to copy out and no peer
     std::vector<XSwap> xq{};
     int xq_stage{};
